@@ -8,5 +8,5 @@ const localClock = new Intl.DateTimeFormat('en-GB', {
 
 export function attendanceClock(instant: Date) {
   const parts = Object.fromEntries(localClock.formatToParts(instant).map(({ type, value }) => [type, value]))
-  return { date: `${parts.year}-${parts.month}-${parts.day}`, time: `${parts.hour}:${parts.minute}:${parts.second}` }
+  return { date: `${parts.year.padStart(4, '0')}-${parts.month}-${parts.day}`, time: `${parts.hour}:${parts.minute}:${parts.second}` }
 }

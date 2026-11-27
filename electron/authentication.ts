@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { z } from 'zod'
 import type { LoginInput, SessionStatus } from '../shared/attendance'
+import type { PasswordChange } from '../shared/settings'
 import type { AttendanceDatabase } from './database'
 
 const lifetime = 30 * 24 * 60 * 60 * 1000
@@ -91,5 +92,20 @@ export class Authentication {
   logout() {
     this.db.writeRememberedSession(null)
     this.session = null
+  }
+
+  changePassword(input: PasswordChange) {
+    const session = this.current()
+    if (!session) throw new Error('Sign in to change your password.')
+    const credentialVersion = this.db.changeAdminPassword(session.userId, input)
+    this.session = { userId: session.userId, credentialVersion, remembered: null }
+  }
+
+  afterDatabaseRestore() {
+    const session = this.session
+    this.session = session && this.db.adminCredentialVersion(session.userId) === session.credentialVersion
+      ? { ...session, remembered: null }
+      : null
+    return this.session !== null
   }
 }

@@ -10,13 +10,13 @@ RFID Attendance is a single-PC Windows app for recording time in and time out wi
 4. Create a schedule in **Schedules**. In **Attendees**, select **Add Attendee**, tap an RFID card, and enter the attendee’s ID number, name, schedule, and type. Middle initial, suffix, phone number, and email are optional.
 5. Open **Edit** to change an attendee’s details or schedule. Use **Rescan RFID** to capture a card in either form. Remove any card still on the reader before tapping again. **Cancel Rescan** restores the prior UID and form values. Deletion requires confirmation and is blocked for attendees with attendance history or class roster references.
 6. Open **Attendance** to scan cards. An attendee’s first tap records time in. Each later tap on the same Manila calendar date records or updates time out. Remove the card between taps. **Go to Dashboard** leaves the live scanner and keeps the saved records. Returning to Attendance restores the current date’s records.
-7. In **Reports**, filter by date, subject, or section and export to CSV. Both date bounds are inclusive in Asia/Manila. When importing the CSV into Excel, set **Student Number** to Text if numbers contain leading zeros.
+7. Open **Reports → OJT Report** to issue a weekly PDF. The PDF footer shows its generation time in Manila and its reference code. **Verify Report** uses that code to retrieve a matching local issuance and its original PDF. Compare the original with the copy you received.
 
 ## Local database
 
 Electron opens `attendance.sqlite3` under `app.getPath('userData')`, normally `%APPDATA%\RFID Attendance` on Windows. SQLite uses WAL journaling and enforces foreign keys. Close the app before copying the database for a manual backup. Store future captured image files under the same persistent user-data directory, for example under `attendance-images\`, and save only path references in SQLite.
 
-Schema version 3 uses SQLite's `PRAGMA user_version`. A fresh database has these nine application tables:
+Schema version 5 uses SQLite's `PRAGMA user_version`. A fresh database has ten application tables.
 
 | Table | Data and constraints |
 | --- | --- |
@@ -25,16 +25,23 @@ Schema version 3 uses SQLite's `PRAGMA user_version`. A fresh database has these
 | `years` | Unique academic year titles, ordered dates, and at most one current year. |
 | `rfids` | Unique inventory UIDs stored as text. The reader uses uppercase hexadecimal bytes and preserves leading zeros. |
 | `attendees` | Unique school IDs and optional unique RFID assignments. The editor requires a schedule and attendee type. Middle initial, suffix, text phone number, and email are optional. Legacy records can have an unassigned type or schedule. Card confirmation enrolls the UID in inventory before assignment. |
-| `attendances` | One row per attendee and date, including archived and soft-deleted rows. The live scanner fills the available time fields on that row. A hard delete of an attendee cascades to attendance, and the desktop workflow keeps historical data. |
+| `attendances` | One genuine row and one Developer Mode test row per attendee and date. Archived and soft-deleted rows keep their daily keys. A hard delete of an attendee cascades to attendance, and the desktop workflow keeps historical data. |
 | `holidays` | Unique names, ordered date ranges, and nullable applicability flags for OJTs, instructors and faculty. |
 | `images` | Image path references with `time_in` or `time_out` type and an `is_archived` flag. A hard delete of the attendance row cascades to its images. |
 | `settings` | Unique text keys and values. The `ncis.desktop.session_state` key preserves historical roster and session metadata. The `ncis.desktop.attendance_context.*` prefix holds the schedule and remarks saved with each scan, along with legacy report attribution. |
+| `issued_reports` | Immutable OJT issuances with a unique reference code, reporting dates, generation timestamp, attendance snapshot, template SHA-256, original PDF bytes and PDF SHA-256. |
 
 Dates use `YYYY-MM-DD` and daily times use 24-hour `HH:mm:ss`. Attendance uses the assigned schedule for the Manila weekday. The first tap saves the schedule times used for both remarks. Time in through 15 minutes after the scheduled start is On Time. Later arrivals are Late. Time out before the scheduled end is Undertime, from the scheduled end through 15 minutes afterward is On Time, and beyond 15 minutes is Overtime. Overtime is a time-based remark only. A card with no assigned schedule or a non-working day receives feedback and creates no attendance row.
 
 ### Upgrading an existing desktop database
 
-Startup creates a consistent `attendance.sqlite3.pre-v3-<id>.bak` beside any populated database before migration. It applies the schema and data changes in one transaction. Upgrading from version 2 adds attendee profile columns in place and preserves existing attendance, images, and report attribution. The migration derives a middle initial and copies recognizable phone or email values from the legacy contact field. The original middle names, contact values, and numeric type and suffix codes remain in the database. Select an attendee type the next time you save a legacy attendee.
+Startup creates a consistent `attendance.sqlite3.pre-v5-<id>.bak` beside any populated database before migration. It applies the schema and data changes in one transaction. Upgrading from version 2 adds attendee profile columns in place and preserves existing attendance, images, and report attribution. The migration derives a middle initial and copies recognizable phone or email values from the legacy contact field. The original middle names, contact values, and numeric type and suffix codes remain in the database. Select an attendee type the next time you save a legacy attendee.
+
+### SQL backups
+
+Use **Settings → Database Backup & Restore** to download an SQLite SQL snapshot of the application tables, including archived attendance, password hashes, operational settings, issued reports, and their original PDF files. The filename uses actual Manila time. Treat the file as sensitive. Test scans, remembered sign-in tokens, and opaque legacy settings are excluded.
+
+To restore, disable Developer Mode, select an NCIS-AMS version 4 or 5 SQL backup, and confirm replacement. The app validates the backup and saves a recovery SQL file in its data folder before starting the replacement. Issued reports already on the PC remain verifiable. Restore imports additional issuances and rejects conflicting records with the same reference code. Use the credentials from the restored backup if they differ from your current credentials. The download and restore limit is 128 MiB per SQL file.
 
 When upgrading older desktop databases, the migration converts legacy students to attendees, cards to inventory and assignments, and class check-ins to Manila daily attendance. It resumes the active class and retains report attribution. The old student editor stores a single display name, which migrates intact into `fname` with an empty `lname`. Structurally compatible source tables with approved names are retained under `ncis_source_*` during the upgrade. Obsolete source tables stay available for review.
 
@@ -98,7 +105,15 @@ npm run dist
 
 `npm ci` prepares and rebuilds the PC/SC binding for Electron. The preparation step lets Windows manage the Smart Card service and lets the app retry without elevation if PC/SC is unavailable. The bundled SQLite binding uses Node-API. The x64 NSIS installer is written to `release/RFID-Attendance-Setup.exe` and is unsigned by default.
 
-Use `npm run dev` for desktop sign-in during development and the NSIS installer for deployment. `npm run dev:frontend` only serves the browser preview. The legacy `npm run tauri dev` and `npm run tauri build` commands redirect to the Electron development app and Windows package.
+## Desktop development
+
+Run `npm run dev` for the Electron desktop app with sign-in, SQLite, and RFID. It compiles the Electron main process and preload, starts Vite at `http://127.0.0.1:3000`, and opens the window once Vite is listening. Keep the command running while you edit React or CSS. React Fast Refresh usually preserves component state. Some edits reload the page in the same window. Restart the command after changing the Electron main process, preload, native bindings, or startup scripts.
+
+`npm run tauri dev` is a compatibility alias for `npm run dev`. For a renderer preview, use `npm run dev:frontend` in a browser or `npm exec -- tauri dev` for the native Tauri shell. Sign-in, RFID, and SQLite use the Electron bridge. Run one of these launch commands at a time because they share a strict port.
+
+`npm run build` creates the static build. `npm run dist` creates the Windows installer, whose window loads the bundled renderer from disk. The legacy `npm run tauri build` command still builds that same Windows installer.
+
+The first `npm run dev` or `npm run dist` downloads and verifies a pinned LibreOffice runtime for OJT PDF export. The download is about 360 MB and is cached in `build/ojt-converter`. To prepare it separately, run `npm run prepare:ojt-converter`. The Windows installer bundles the converter, its license and source notices, and `docs/templates/attendance_report.docx`. Export runs locally in the installed app without an internet connection or a separate Office installation.
 
 ## Hardware and installation acceptance
 

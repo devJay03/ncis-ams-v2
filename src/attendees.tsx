@@ -10,7 +10,8 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { errorText, type PageProps } from './app'
+import { errorText } from '@/lib/utils'
+import type { PageProps } from './app'
 import { EmptyState } from '@/components/empty-state'
 
 type Navigate = (page: Page, success?: string) => Promise<boolean>

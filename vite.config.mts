@@ -5,6 +5,12 @@ import { defineConfig } from 'vite'
 
 export default defineConfig({
   base: './',
+  server: {
+    host: '127.0.0.1',
+    port: 3000,
+    strictPort: true,
+    watch: { ignored: ['**/electron/**', '**/dist-electron/**', '**/src-tauri/**', '**/release/**'] },
+  },
   plugins: [
     react(),
     tailwindcss(),

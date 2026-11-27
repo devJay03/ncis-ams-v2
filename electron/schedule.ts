@@ -15,7 +15,7 @@ export function expectedTimes(schedule: ScheduleTimes | null | undefined, date: 
 
 const graceMilliseconds = 15 * 60_000
 
-function millisecondsOfDay(time: string) {
+export function millisecondsOfDay(time: string) {
   const [hours, minutes, seconds] = time.split(':').map(Number)
   return ((hours * 60 + minutes) * 60 + seconds) * 1000
 }

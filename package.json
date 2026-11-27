@@ -8,16 +8,19 @@
   "main": "dist-electron/electron/main.js",
   "scripts": {
     "postinstall": "node scripts/prepare-pcsc.cjs && electron-builder install-app-deps",
-    "dev": "npm run build && electron .",
-    "dev:frontend": "vite --host 127.0.0.1 --port 3000 --strictPort",
+    "dev": "npm run prepare:ojt-converter && tsc -p tsconfig.electron.json && node scripts/dev-desktop.mjs",
+    "dev:frontend": "vite",
     "build": "tsc -p tsconfig.electron.json && tsc -p tsconfig.json && vite build",
-    "test": "tsc -p tsconfig.electron.json && node --test tests/database.test.cjs tests/attendance.test.cjs",
-    "dist": "npm run build && electron-builder --win nsis --x64 --publish never",
+    "test": "tsc -p tsconfig.electron.json && node --test tests/database.test.cjs tests/attendance.test.cjs tests/ojt-weekly-docx.test.cjs tests/ojt-issuance.test.cjs",
+    "dist": "npm run prepare:ojt-converter && npm run build && electron-builder --win nsis --x64 --publish never",
+    "prepare:ojt-converter": "node scripts/prepare-ojt-converter.cjs",
     "tauri": "node scripts/desktop-compat.cjs"
   },
   "dependencies": {
     "better-sqlite3": "13.2.0",
+    "jszip": "3.10.1",
     "nfc-pcsc": "0.8.1",
+    "pdf-lib": "1.17.1",
     "zod": "^4.0.0"
   },
   "devDependencies": {
@@ -56,6 +59,17 @@
     ],
     "asarUnpack": [
       "**/*.node"
+    ],
+    "extraResources": [
+      {
+        "from": "docs/templates/attendance_report.docx",
+        "to": "templates/attendance_report.docx"
+      },
+      {
+        "from": "build/ojt-converter/runtime",
+        "to": "ojt-converter",
+        "filter": ["**/*", "!*.msi", "!System/**", "!System64/**"]
+      }
     ],
     "win": {
       "target": "nsis",

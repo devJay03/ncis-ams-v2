@@ -8,6 +8,7 @@ import { EmptyState } from '@/components/empty-state'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { DeveloperClock, useApplicationTime } from '@/components/developer-clock'
 
 const stationDate = new Intl.DateTimeFormat('en-PH', {
   timeZone: attendanceTimeZone, weekday: 'long', month: 'long', day: 'numeric', year: 'numeric',
@@ -16,12 +17,8 @@ const stationTime = new Intl.DateTimeFormat('en-PH', {
   timeZone: attendanceTimeZone, hour: 'numeric', minute: '2-digit', second: '2-digit',
 })
 
-function AttendanceClock() {
-  const [now, setNow] = useState(() => new Date())
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(new Date()), 1000)
-    return () => window.clearInterval(timer)
-  }, [])
+function AttendanceClock({ offsetMs }: { offsetMs: number | null }) {
+  const now = useApplicationTime(offsetMs)
   return <div className="attendance-clock">
     <time className="subtle" dateTime={attendanceClock(now).date}>{stationDate.format(now)}</time>
     <time className="attendance-clock-time" dateTime={now.toISOString()}>{stationTime.format(now)}</time>
@@ -161,8 +158,8 @@ function TodayAttendance({ rows }: { rows: DailyAttendance[] }) {
   </Card>
 }
 
-export function AttendanceLayout({ children, notice, goToDashboard }: {
-  children: ReactNode; notice: ReactNode; goToDashboard: () => void
+export function AttendanceLayout({ children, notice, goToDashboard, clockOffset }: {
+  children: ReactNode; notice: ReactNode; goToDashboard: () => void; clockOffset: number | null
 }) {
   const heading = useRef<HTMLHeadingElement>(null)
   useEffect(() => heading.current?.focus(), [])
@@ -170,6 +167,7 @@ export function AttendanceLayout({ children, notice, goToDashboard }: {
   return <main className="attendance-live">
     <header className="attendance-live-header">
       <h1 ref={heading} tabIndex={-1}>Live attendance</h1>
+      {clockOffset !== null && <DeveloperClock offsetMs={clockOffset} />}
       <Button variant="outline" onClick={goToDashboard}><LayoutDashboard aria-hidden /> Go to Dashboard</Button>
     </header>
     {notice}
@@ -185,7 +183,7 @@ export function LiveAttendancePage({ state, retrying, retry }: { state: Snapshot
   return <div className="attendance-live-grid">
     <div className="attendance-live-side">
       <Card className="attendance-side-card attendance-station">
-        <AttendanceClock />
+        <AttendanceClock offsetMs={state.clock.offsetMs} />
         <ScannerStatus reader={state.reader} />
         {ready && <p className="subtle">Tap your registered card for time in. Remove it before tapping again to record or update time out.</p>}
         {ready && <div className="attendance-scan-result" role="status">
@@ -198,6 +196,6 @@ export function LiveAttendancePage({ state, retrying, retry }: { state: Snapshot
       {!ready && <ScannerAlert status={state.reader} retrying={retrying} retry={retry} />}
       <LatestAttendee row={latest} />
     </div>
-    <TodayAttendance key={state.attendanceDate} rows={state.dailyAttendance} />
+    <TodayAttendance key={`${state.attendanceDate}/${state.clock.offsetMs !== null}`} rows={state.dailyAttendance} />
   </div>
 }

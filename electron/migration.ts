@@ -4,7 +4,9 @@ import { attendanceClock } from '../shared/attendance-time'
 import { validAttendeeEmail, validAttendeePhone } from '../shared/attendee'
 import type { ClassGroup } from '../shared/attendance'
 import { dailyTime } from './schedule'
-import { approvedTables, attendeeProfileColumns, schema, schemaVersion, timestampTrigger, timestampTriggers, weekdays } from './schema'
+import { isStoredPasswordHash } from './password'
+import { approvedTables, attendanceIndex, attendanceTable, attendeeProfileColumns, issuedReportSchema, issuedReportTriggers, issuedReportsTable, schema, schemaVersion,
+  timestampTrigger, timestampTriggers, weekdays } from './schema'
 import { attendanceContextCleanup, attendanceContextPrefix, saveAttendanceContext, saveSessionState, sessionStateKey, type HistoricalSession } from './session-state'
 
 const desktopTables = ['students', 'classes', 'class_roster', 'cards', 'sessions', 'session_roster', 'attendance']
@@ -47,8 +49,7 @@ function copyApprovedTables(db: Database.Database, sources: Map<ApprovedTable, s
     const columns = (db.prepare(`PRAGMA table_info(${quote(table)})`).all() as { name: string }[]).map(column => column.name)
     for (const row of db.prepare(`SELECT * FROM ${quote(source)}`).safeIntegers().all() as Row[]) {
       try {
-        if (table === 'users' && (typeof row.password !== 'string' ||
-            !/^(?:scrypt\$[0-9a-f]{64}\$[0-9a-f]{128}|\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}|\$argon2(?:id|i|d)\$v=19\$m=\d+,t=\d+,p=\d+\$[A-Za-z0-9+/]+\$[A-Za-z0-9+/]+)$/.test(row.password))) {
+        if (table === 'users' && !isStoredPasswordHash(row.password)) {
           throw new Error('Unrecognized password hash. Local credentials require review before migration.')
         }
         if (table === 'images' && 'is_archive' in row) {
@@ -174,6 +175,21 @@ function fillLegacyAttendeeProfile(db: Database.Database) {
   }
 }
 
+function upgradeAttendance(db: Database.Database) {
+  const columns = 'id, attendee_id, time_in, time_out, date_logged, is_late, is_undertime, is_archived, created_at, updated_at, deleted_at'
+  db.exec(`
+    ${attendanceTable('ncis_new_attendances')}
+    INSERT INTO ncis_new_attendances (${columns}) SELECT ${columns} FROM attendances;
+    DROP TABLE attendances;
+    ALTER TABLE ncis_new_attendances RENAME TO attendances;
+    ${attendanceIndex}
+    ${attendanceContextCleanup}
+  `)
+  if ((db.pragma('foreign_key_check') as unknown[]).length) {
+    throw new Error('The attendance upgrade detected a broken foreign key.')
+  }
+}
+
 export function initializeDatabase(db: Database.Database) {
   db.pragma('foreign_keys = ON')
   const previousData = db.pragma('data_version', { simple: true })
@@ -184,21 +200,32 @@ export function initializeDatabase(db: Database.Database) {
     db.pragma('journal_mode = WAL')
     return
   }
-  if (version !== 0 && version !== 1 && version !== 2) throw new Error('This database was created by a different version of RFID Attendance.')
+  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4) {
+    throw new Error('This database was created by a different version of RFID Attendance.')
+  }
 
   const backup = tables.some(table => hasRows(db, table)) && db.name !== ':memory:'
     ? `${db.name}.pre-v${schemaVersion}-${randomUUID()}.bak` : null
   if (backup) db.prepare('VACUUM INTO ?').run(backup)
 
+  // Retain child rows while replacing the old daily unique constraint. Verify
+  // all relationships before committing, then restore foreign-key enforcement.
+  if (version === 2 || version === 3) db.pragma('foreign_keys = OFF')
   try {
     db.transaction(() => {
       if (db.pragma('data_version', { simple: true }) !== previousData) throw new Error('The source changed during backup. Close other database connections and retry.')
-      if (version === 2) {
-        if (approvedTables.some(table => !tables.includes(table))) throw new Error('The database is missing approved tables.')
-        for (const column of attendeeProfileColumns) db.exec(`ALTER TABLE attendees ADD COLUMN ${column}`)
-        db.exec('DROP TRIGGER IF EXISTS ncis_touch_attendees')
-        fillLegacyAttendeeProfile(db)
-        db.exec(timestampTrigger('attendees'))
+      if (version === 2 || version === 3 || version === 4) {
+        if (approvedTables.some(table => table !== issuedReportsTable && !tables.includes(table))) {
+          throw new Error('The database is missing approved tables.')
+        }
+        if (version === 2) {
+          for (const column of attendeeProfileColumns) db.exec(`ALTER TABLE attendees ADD COLUMN ${column}`)
+          db.exec('DROP TRIGGER IF EXISTS ncis_touch_attendees')
+          fillLegacyAttendeeProfile(db)
+          db.exec(timestampTrigger('attendees'))
+        }
+        if (version !== 4) upgradeAttendance(db)
+        db.exec(issuedReportSchema + issuedReportTriggers)
         db.pragma(`user_version = ${schemaVersion}`)
         return
       }
@@ -229,11 +256,14 @@ export function initializeDatabase(db: Database.Database) {
       if (tables.includes('schedule_details')) migrateScheduleDetails(db)
       db.exec(timestampTriggers)
       db.exec(attendanceContextCleanup)
+      db.exec(issuedReportTriggers)
       db.pragma(`user_version = ${schemaVersion}`)
     }).immediate()
   } catch (error) {
     const recovery = backup ? ` Backup: ${backup}` : ''
     throw new Error(`Database migration stopped. ${(error as Error).message} The source data was preserved.${recovery}`, { cause: error })
+  } finally {
+    db.pragma('foreign_keys = ON')
   }
   db.pragma('journal_mode = WAL')
 }

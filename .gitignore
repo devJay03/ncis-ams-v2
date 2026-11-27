@@ -2,6 +2,7 @@ node_modules/
 dist/
 dist-electron/
 release/
+/build/ojt-converter/
 *.log
 /src-tauri/target/
 /src-tauri/gen/schemas/

@@ -1,7 +1,8 @@
 import { weekdays } from '../shared/schedule'
 import { attendeeTypes } from '../shared/attendee'
+import { referenceAlphabet } from '../shared/ojt-weekly'
 
-export const schemaVersion = 3
+export const schemaVersion = 5
 export { weekdays }
 
 const timestamp = "TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
@@ -13,7 +14,9 @@ const validDate = (column: string) => `${column} GLOB '[0-9][0-9][0-9][0-9]-[0-9
 const date = (column: string) => `${column} TEXT NOT NULL CHECK (${validDate(column)})`
 const time = (column: string, required = false) => `${column} TEXT ${required ? 'NOT NULL' : ''} CHECK (${validTime(column)})`
 
-export const approvedTables = ['users', 'schedules', 'years', 'rfids', 'attendees', 'attendances', 'holidays', 'images', 'settings'] as const
+export const issuedReportsTable = 'issued_reports'
+const previousTables = ['users', 'schedules', 'years', 'rfids', 'attendees', 'attendances', 'holidays', 'images', 'settings'] as const
+export const approvedTables = [...previousTables, issuedReportsTable] as const
 export const attendeeProfileColumns = [
   'middle_initial TEXT',
   'name_suffix TEXT',
@@ -22,7 +25,25 @@ export const attendeeProfileColumns = [
   'email_address TEXT',
 ]
 
-export const schema = `
+export const attendanceTable = (name: 'attendances' | 'ncis_new_attendances') => `
+  CREATE TABLE ${name} (
+    id INTEGER PRIMARY KEY,
+    attendee_id INTEGER NOT NULL REFERENCES attendees(id) ON DELETE CASCADE,
+    ${time('time_in')},
+    ${time('time_out')},
+    ${date('date_logged')},
+    ${flag('is_late', 0)},
+    ${flag('is_undertime', 0)},
+    ${flag('is_archived', 0)},
+    ${flag('is_test', 0)},
+    ${timestamps},
+    deleted_at TEXT,
+    UNIQUE (attendee_id, date_logged, is_test)
+  );
+`
+export const attendanceIndex = 'CREATE INDEX ncis_attendance_date ON attendances(is_archived, date_logged);'
+
+export const schemaV4 = `
   CREATE TABLE users (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
@@ -77,20 +98,8 @@ export const schema = `
   );
   CREATE INDEX ncis_attendee_schedule ON attendees(schedule_id);
   CREATE INDEX ncis_attendee_year ON attendees(year_id);
-  CREATE TABLE attendances (
-    id INTEGER PRIMARY KEY,
-    attendee_id INTEGER NOT NULL REFERENCES attendees(id) ON DELETE CASCADE,
-    ${time('time_in')},
-    ${time('time_out')},
-    ${date('date_logged')},
-    ${flag('is_late', 0)},
-    ${flag('is_undertime', 0)},
-    ${flag('is_archived', 0)},
-    ${timestamps},
-    deleted_at TEXT,
-    UNIQUE (attendee_id, date_logged)
-  );
-  CREATE INDEX ncis_attendance_date ON attendances(date_logged);
+  ${attendanceTable('attendances')}
+  ${attendanceIndex}
   CREATE TABLE holidays (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -120,11 +129,40 @@ export const schema = `
   );
 `
 
-export const timestampTrigger = (table: typeof approvedTables[number]) => `
+const referenceGroup = `[${referenceAlphabet}]`.repeat(4)
+const digest = (column: string) => `length(${column}) = 64 AND ${column} NOT GLOB '*[^0-9a-f]*'`
+export const issuedReportSchema = `
+  CREATE TABLE ${issuedReportsTable} (
+    id INTEGER PRIMARY KEY,
+    reference_code TEXT NOT NULL UNIQUE CHECK (reference_code GLOB 'EDP-${referenceGroup}-${referenceGroup}-${referenceGroup}'),
+    ${date('period_from')},
+    ${date('period_to')},
+    generated_at TEXT NOT NULL CHECK (strftime('%Y-%m-%dT%H:%M:%fZ', generated_at) IS generated_at),
+    ojt_count INTEGER NOT NULL CHECK (typeof(ojt_count) = 'integer' AND ojt_count > 0),
+    snapshot TEXT NOT NULL CHECK (json_valid(snapshot)),
+    template_version TEXT NOT NULL CHECK (${digest('template_version')}),
+    pdf_sha256 TEXT NOT NULL CHECK (${digest('pdf_sha256')}),
+    pdf BLOB NOT NULL CHECK (typeof(pdf) = 'blob'),
+    CHECK (strftime('%w', period_from) = '1' AND date(period_from, '+4 days') = period_to)
+  );
+`
+export const issuedReportTriggers = `
+  CREATE TRIGGER ncis_issued_reports_no_replace BEFORE INSERT ON ${issuedReportsTable}
+  WHEN EXISTS (SELECT 1 FROM ${issuedReportsTable} WHERE reference_code = NEW.reference_code OR id = NEW.id)
+  BEGIN SELECT RAISE(IGNORE); END;
+  CREATE TRIGGER ncis_issued_reports_no_update BEFORE UPDATE ON ${issuedReportsTable}
+  BEGIN SELECT RAISE(ABORT, 'Issued reports are immutable'); END;
+  CREATE TRIGGER ncis_issued_reports_no_delete BEFORE DELETE ON ${issuedReportsTable}
+  BEGIN SELECT RAISE(ABORT, 'Issued reports are immutable'); END;
+`
+export const schema = schemaV4 + issuedReportSchema
+
+export const timestampTrigger = (table: typeof previousTables[number]) => `
   CREATE TRIGGER ncis_touch_${table} AFTER UPDATE ON ${table}
   WHEN NEW.updated_at IS OLD.updated_at AND NEW.updated_at IS NOT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
   BEGIN
     UPDATE ${table} SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = NEW.id;
   END;
 `
-export const timestampTriggers = approvedTables.filter(table => table !== 'images').map(timestampTrigger).join('\n')
+// Attendance writes set timestamps explicitly so archive operations can retain them.
+export const timestampTriggers = previousTables.filter(table => table !== 'images' && table !== 'attendances').map(timestampTrigger).join('\n')

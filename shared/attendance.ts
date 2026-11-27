@@ -1,5 +1,7 @@
 import type { ScheduleInput, ScheduleRow } from './schedule'
 import type { AttendeeInput, AttendeeRow, AttendeeSaveResult, AttendeeType, Registration } from './attendee'
+import type { BackupRestoreResult, BackupSelection, ClockInput, ClockState, PasswordChange } from './settings'
+import type { OjtIssuance, OjtVerification, OjtWeek, OjtWeeklyReport } from './ojt-weekly'
 
 export type TimeInRemark = 'On Time' | 'Late'
 export type TimeOutRemark = 'Undertime' | 'On Time' | 'Overtime'
@@ -50,6 +52,7 @@ export type ScanResult = {
   attendanceId?: number
 }
 export type Snapshot = {
+  clock: ClockState
   students: Student[]
   attendees: AttendeeRow[]
   classes: ClassGroup[]
@@ -70,6 +73,13 @@ export type AttendanceApi = {
   checkSession(): Promise<SessionStatus>
   login(input: LoginInput): Promise<SessionStatus>
   logout(): Promise<void>
+  changePassword(input: PasswordChange): Promise<void>
+  unlockDeveloper(password: string): Promise<void>
+  applyClock(input: ClockInput): Promise<void>
+  resetClock(): Promise<number>
+  downloadSqlBackup(): Promise<string | null>
+  selectSqlBackup(): Promise<BackupSelection | null>
+  restoreSqlBackup(token: string): Promise<BackupRestoreResult>
   snapshot(): Promise<Snapshot>
   saveAttendee(input: AttendeeInput): Promise<AttendeeSaveResult>
   deleteAttendee(id: number): Promise<void>
@@ -83,5 +93,11 @@ export type AttendanceApi = {
   onReaderStatus(callback: (status: ReaderStatus) => void): () => void
   report(filters: ReportFilters): Promise<Report>
   exportReport(filters: ReportFilters): Promise<boolean>
+  ojtReportWeeks(): Promise<OjtWeek[]>
+  ojtWeeklyReport(from: string): Promise<OjtWeeklyReport>
+  downloadOjtWeeklyReport(from: string): Promise<OjtIssuance | null>
+  verifyOjtReport(reference: string): Promise<OjtVerification | null>
+  viewIssuedOjtPdf(reference: string): Promise<void>
+  downloadIssuedOjtPdf(reference: string): Promise<boolean>
   onChange(callback: () => void): () => void
 }

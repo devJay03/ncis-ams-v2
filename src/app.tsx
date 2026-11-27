@@ -1,30 +1,25 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { CircleAlert } from 'lucide-react'
 import type { AttendanceApi, ReaderStatus, Snapshot } from '../shared/attendance'
-import { attendanceClock, attendanceTimeZone } from '../shared/attendance-time'
-import { DesktopLayout, isAttendeeEditPage, isScheduleEditPage, PageBanner, pageFromLocation, pageHref, pageTitle, readTheme, type Page } from '@/components/desktop-layout'
+import { attendanceClock } from '../shared/attendance-time'
+import { DesktopLayout, isAttendeeEditPage, isOjtWeeklyDetailPage, isScheduleEditPage, legacyReportsHash, PageBanner, pageFromLocation, pageHref, pageTitle, readTheme, type Page } from '@/components/desktop-layout'
 import { Button } from '@/components/ui/button'
+import { errorText } from '@/lib/utils'
 import { Dashboard } from './dashboard'
 import { AttendanceLayout, LiveAttendancePage } from './attendance'
 import { AttendeeEditor, AttendeesPage } from './attendees'
 import { ScheduleEditor, SchedulesPage } from './schedules'
-import { ReaderPage, ReportsPage } from './reports'
+import { ReaderPage } from './reader'
+import { OjtWeeklyDetails, OjtWeeklyReports } from './ojt-weekly'
 import { Login } from './login'
+import { SettingsPage } from './settings'
 
 declare global {
   interface Window { attendance?: AttendanceApi }
 }
 
-export type Action = (operation: () => Promise<unknown>, success?: string) => Promise<boolean>
+export type Action = (operation: () => Promise<unknown>, success?: string, options?: { refresh?: boolean }) => Promise<boolean>
 export type PageProps = { state: Snapshot; api: AttendanceApi; run: Action; busy: boolean }
-
-export function errorText(error: unknown) {
-  return error instanceof Error ? error.message : String(error)
-}
-
-export function localTime(timestamp: string) {
-  return new Date(timestamp).toLocaleTimeString('en-PH', { timeZone: attendanceTimeZone, hour: 'numeric', minute: '2-digit', second: '2-digit' })
-}
 
 const signInServiceError = 'The desktop app could not connect to the local sign-in service. Restart RFID Attendance and try again.'
 
@@ -34,7 +29,9 @@ export function App() {
     typeof bridge.logout === 'function' ? bridge : undefined
   const [authenticated, setAuthenticated] = useState<boolean | null>(null)
   const [serviceError, setServiceError] = useState<string | null>(null)
+  const [loginNotice, setLoginNotice] = useState<string | null>(null)
   const [rememberUnavailable, setRememberUnavailable] = useState(false)
+  const legacyReportRequested = useRef(false)
   const signedOut = useCallback(() => {
     setRememberUnavailable(false)
     setAuthenticated(false)
@@ -50,6 +47,7 @@ export function App() {
       if (status.authenticated && (!window.location.hash || window.location.hash === '#/login')) {
         window.history.replaceState(null, '', pageHref('dashboard'))
       }
+      setServiceError(null)
       setAuthenticated(status.authenticated)
     }).catch(() => {
       if (!active) return
@@ -62,6 +60,7 @@ export function App() {
   useLayoutEffect(() => {
     if (authenticated !== false) return
     const showLogin = () => {
+      if (window.location.hash === legacyReportsHash) legacyReportRequested.current = true
       if (window.location.hash !== '#/login') window.history.replaceState(null, '', '#/login')
     }
     showLogin()
@@ -93,23 +92,30 @@ export function App() {
 
   const bridgeError = window.location.protocol === 'file:'
     ? 'The desktop sign-in connection could not start. Restart RFID Attendance or reinstall it if the issue persists.'
-    : 'Sign-in requires the RFID Attendance desktop app. From the project folder, run npm run dev.'
+    : 'The desktop sign-in connection is unavailable in this window. Run npm run dev from the project folder to open RFID Attendance.'
   if (!api || !authenticated) return <Login api={serviceError ? undefined : api} checking={Boolean(api) && authenticated === null}
-    serviceError={api ? serviceError : bridgeError}
+    serviceError={api ? serviceError : bridgeError} notice={loginNotice}
     signedIn={unavailable => {
-      window.history.replaceState(null, '', pageHref('dashboard'))
+      window.history.replaceState(null, '', pageHref(legacyReportRequested.current ? 'reports/ojt-weekly' : 'dashboard'))
+      legacyReportRequested.current = false
       setServiceError(null)
+      setLoginNotice(null)
       setRememberUnavailable(unavailable)
       setAuthenticated(true)
     }} />
 
-  return <AttendanceWorkspace api={api} rememberUnavailable={rememberUnavailable} signedOut={signedOut} />
+  return <AttendanceWorkspace api={api} rememberUnavailable={rememberUnavailable} signedOut={signedOut}
+    onRestoreSignOut={() => {
+      setLoginNotice('Database restored and recovery backup saved. Sign in with the administrator credentials from the backup.')
+      signedOut()
+    }} />
 }
 
-function AttendanceWorkspace({ api, rememberUnavailable, signedOut }: {
+function AttendanceWorkspace({ api, rememberUnavailable, signedOut, onRestoreSignOut }: {
   api: AttendanceApi
   rememberUnavailable: boolean
   signedOut: () => void
+  onRestoreSignOut: () => void
 }) {
   const [page, setPage] = useState(pageFromLocation)
   const [reader, setReader] = useState<ReaderStatus>({ state: 'checking', names: [], error: null })
@@ -124,6 +130,7 @@ function AttendanceWorkspace({ api, rememberUnavailable, signedOut }: {
   const [busy, setBusy] = useState(false)
   const pending = useRef(false)
   const refreshVersion = useRef(0)
+  const clockOffset = state?.clock.offsetMs ?? null
 
   useEffect(() => {
     let active = true
@@ -175,28 +182,31 @@ function AttendanceWorkspace({ api, rememberUnavailable, signedOut }: {
   useEffect(() => {
     const load = () => void refresh().catch(error => setNotice({ text: errorText(error), error: true }))
     const unsubscribe = api.onChange(load)
-    let date = attendanceClock(new Date()).date
+    load()
+    return unsubscribe
+  }, [api, refresh])
+
+  useEffect(() => {
+    const load = () => void refresh().catch(error => setNotice({ text: errorText(error), error: true }))
+    const currentDate = () => attendanceClock(new Date(Date.now() + (clockOffset ?? 0))).date
+    let date = currentDate()
     const timer = window.setInterval(() => {
-      const today = attendanceClock(new Date()).date
+      const today = currentDate()
       if (today === date) return
       date = today
       load()
     }, 1000)
-    load()
-    return () => {
-      window.clearInterval(timer)
-      unsubscribe()
-    }
-  }, [api, refresh])
+    return () => window.clearInterval(timer)
+  }, [clockOffset, refresh])
 
-  const run: Action = useCallback(async (operation, success) => {
+  const run: Action = useCallback(async (operation, success, options) => {
     if (pending.current) return false
     pending.current = true
     setBusy(true)
     setNotice(null)
     try {
       await operation()
-      await refresh()
+      if (options?.refresh !== false) await refresh()
       if (success) setNotice({ text: success, error: false })
       return true
     } catch (error) {
@@ -229,8 +239,11 @@ function AttendanceWorkspace({ api, rememberUnavailable, signedOut }: {
 
   useEffect(() => {
     const syncLocation = async () => {
-      if (!await changePage(pageFromLocation())) window.history.replaceState(null, '', pageHref(page))
+      const next = pageFromLocation()
+      if (!await changePage(next)) window.history.replaceState(null, '', pageHref(page))
+      else if (window.location.hash === legacyReportsHash) window.history.replaceState(null, '', pageHref(next))
     }
+    if (window.location.hash === legacyReportsHash) void syncLocation()
     window.addEventListener('hashchange', syncLocation)
     return () => window.removeEventListener('hashchange', syncLocation)
   }, [changePage, page])
@@ -270,14 +283,14 @@ function AttendanceWorkspace({ api, rememberUnavailable, signedOut }: {
     setLoadFailed(false)
     void refresh().catch(error => setNotice({ text: errorText(error), error: true }))
   }
-  if (page === 'attendance') return <AttendanceLayout notice={noticeElement} goToDashboard={() => void navigate('dashboard')}>
+  if (page === 'attendance') return <AttendanceLayout clockOffset={clockOffset} notice={noticeElement} goToDashboard={() => void navigate('dashboard')}>
     {props ? <LiveAttendancePage state={props.state} {...readerControls} /> : <div>
       <p className="subtle" role="status">{loadFailed ? 'Attendance data could not be loaded.' : 'Loading attendance…'}</p>
       {loadFailed && <Button variant="outline" onClick={retryLoad}>Retry</Button>}
     </div>}
   </AttendanceLayout>
 
-  return <DesktopLayout page={page} navigate={navigate} hasReader busy={busy} logout={() => void logout()}>
+  return <DesktopLayout page={page} navigate={navigate} hasReader busy={busy} clockOffset={clockOffset} logout={() => void logout()}>
     {noticeElement}
     {page === 'dashboard' ? <Dashboard state={loadFailed ? null : props?.state ?? null} availability={availability} />
       : !props ? <PageBanner title={pageTitle(page)}
@@ -300,7 +313,11 @@ function AttendanceWorkspace({ api, rememberUnavailable, signedOut }: {
             : <PageBanner title="Schedule unavailable" subtitle="This schedule could not be found."
               action={<Button variant="outline" onClick={() => void navigate('schedules')}>Back to Schedules</Button>} />
         )}
-        {page === 'reports' && <ReportsPage {...props} />}
+        {page === 'reports/ojt-weekly' && <OjtWeeklyReports {...props} navigate={navigate} />}
+        {isOjtWeeklyDetailPage(page) && <OjtWeeklyDetails key={page} {...props} from={page.split('/')[2]} navigate={navigate} />}
+        {page === 'reports/faculty' && <PageBanner title="Faculty Report" subtitle="Faculty attendance reporting is not available yet." />}
+        {page === 'reports/staff' && <PageBanner title="Staff Report" subtitle="Staff attendance reporting is not available yet." />}
+        {page === 'settings' && <SettingsPage {...props} onRestoreSignOut={onRestoreSignOut} />}
         {page === 'reader' && <ReaderPage {...props} />}
       </>}
   </DesktopLayout>

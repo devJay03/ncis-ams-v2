@@ -5,10 +5,11 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 const attendanceHero = new URL('./assets/rfid-attendance.svg', import.meta.url).href
 
-export function Login({ api, checking, serviceError, signedIn }: {
+export function Login({ api, checking, serviceError, notice, signedIn }: {
   api: AttendanceApi | undefined
   checking: boolean
   serviceError: string | null
+  notice: string | null
   signedIn: (rememberUnavailable: boolean) => void
 }) {
   const [busy, setBusy] = useState(false)
@@ -44,7 +45,7 @@ export function Login({ api, checking, serviceError, signedIn }: {
     }
   }
 
-  const message = error ?? serviceError
+  const message = serviceError ?? error
   return <main className="login-page">
     <section className="login-panel" aria-labelledby="login-title">
       <div className="login-content">
@@ -56,6 +57,7 @@ export function Login({ api, checking, serviceError, signedIn }: {
           <h1 id="login-title">Sign in</h1>
           <p>Use your administrator account to manage attendance.</p>
         </header>
+        {notice && <p className="login-status" role="status">{notice}</p>}
         {checking ? <p className="login-status" role="status">Checking your session…</p> :
           <form className="login-form" onSubmit={submit} aria-busy={busy}>
             <label className="login-field" htmlFor="login-username">

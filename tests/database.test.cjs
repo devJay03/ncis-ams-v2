@@ -1,17 +1,18 @@
 const assert = require('node:assert/strict')
-const { mkdtempSync, readdirSync, rmSync } = require('node:fs')
-const { randomBytes } = require('node:crypto')
+const { mkdtempSync, readFileSync, readdirSync, rmSync } = require('node:fs')
+const { createHash, randomBytes } = require('node:crypto')
 const { tmpdir } = require('node:os')
-const { join } = require('node:path')
+const { dirname, join } = require('node:path')
 const { test } = require('node:test')
 const Database = require('better-sqlite3')
 const { AttendanceDatabase, hashLocalPassword, rememberedSessionKey } = require('../dist-electron/electron/database')
 const { Authentication } = require('../dist-electron/electron/authentication')
 const { initializeDatabase } = require('../dist-electron/electron/migration')
 const { expectedTimes } = require('../dist-electron/electron/schedule')
-const { schema, attendeeProfileColumns, timestampTriggers } = require('../dist-electron/electron/schema')
+const { schemaV4, attendeeProfileColumns, timestampTriggers } = require('../dist-electron/electron/schema')
 const { scheduleTimeFields } = require('../dist-electron/shared/schedule')
 const { attendanceCsv } = require('../dist-electron/electron/csv')
+const { backupFilename, readSqlBackup, stageSqlBackup, writeSqlBackup } = require('../dist-electron/electron/sql-backup')
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'ncis-db-test-'))
@@ -34,6 +35,103 @@ function fixture(t) {
 
 const tableNames = db => db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name").pluck().all()
 const allDates = { from: '', to: '', subject: '', section: '' }
+
+test('SQL backup is native SQLite SQL and restores archived data, hashes, relationships and remarks', async t => {
+  const { filename, open } = fixture(t)
+  const app = open(AttendanceDatabase)
+  const raw = open()
+  const times = Object.fromEntries(scheduleTimeFields.map(field => [field, null]))
+  app.saveSchedule({ title: 'Day shift', times: { ...times, monday_in: '08:00:00', monday_out: '17:00:00' } })
+  app.saveStudent({ number: '0009', name: "Peña O'Neil\nFixture" })
+  app.assignCard(1, '00AF')
+  raw.exec('UPDATE attendees SET schedule_id = 1 WHERE id = 1')
+  app.saveClass({ subject: 'Math', section: 'A', studentIds: [1] })
+  const at = '2024-01-08T00:20:00.000Z'
+  const genuine = app.recordDailyTap('00AF', at)
+  const testScan = app.recordDailyTap('00AF', at, true)
+  raw.prepare('UPDATE attendances SET is_archived = 1 WHERE id = ?').run(genuine.attendanceId)
+  const image = raw.prepare("INSERT INTO images (attendance_id, date_logged, time, type) VALUES (?, '2024-01-08', '08:20:00', 'time_in')")
+  image.run(genuine.attendanceId)
+  image.run(testScan.attendanceId)
+  app.writeRememberedSession('remembered-session-fixture')
+  raw.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run('legacy.service_secret', 'unsafe-plaintext-fixture')
+
+  const exportPath = join(dirname(filename), backupFilename(new Date('2026-11-28T05:50:00Z')))
+  assert.match(exportPath, /ncis-ams_backup_2026-11-28_135000\.sql$/)
+  const sql = app.exportSqlBackup()
+  writeSqlBackup(exportPath, sql)
+  const imported = open(Database, ':memory:')
+  imported.exec(readFileSync(exportPath, 'utf8'))
+  assert.deepEqual(imported.pragma('foreign_key_check'), [])
+  assert.deepEqual(imported.prepare('SELECT id, is_test, is_archived FROM attendances').all(),
+    [{ id: genuine.attendanceId, is_test: 0, is_archived: 1 }])
+  assert.equal(imported.prepare('SELECT attendance_id FROM images').pluck().get(), genuine.attendanceId)
+  assert.deepEqual(imported.prepare('SELECT key FROM settings ORDER BY key').pluck().all(),
+    [`ncis.desktop.attendance_context.${genuine.attendanceId}`, 'ncis.desktop.session_state'])
+  assert.equal(imported.prepare('SELECT password FROM users').pluck().get(), raw.prepare('SELECT password FROM users').pluck().get())
+  assert.match(imported.prepare('SELECT password FROM users').pluck().get(), /^scrypt\$/)
+
+  const stage = await readSqlBackup(exportPath)
+  t.after(() => stage.close())
+  app.saveStudent({ id: 1, number: '0009', name: 'Changed after download' })
+  const recovery = join(dirname(filename), 'recovery.sql')
+  app.restoreSqlBackup(stage, recovery)
+  assert.equal(app.snapshot().students[0].name, "Peña O'Neil\nFixture")
+  assert.equal(app.snapshot().schedules[0].title, 'Day shift')
+  assert.equal(app.snapshot().classes[0].subject, 'Math')
+  assert.equal(app.listArchived({ from: '', to: '', search: '', page: 1 }).rows[0].timeInRemark, 'Late')
+  assert.equal(app.verifyLocalUser('admin', 'admin').role, 'admin')
+  assert.equal(app.readRememberedSession(), undefined)
+  const before = await readSqlBackup(recovery)
+  t.after(() => before.close())
+  assert.equal(before.prepare('SELECT fname FROM attendees').pluck().get(), 'Changed after download')
+})
+
+test('SQL restore rejects damaged, incompatible and unsafe payloads before touching live data', t => {
+  const { open } = fixture(t)
+  const app = open(AttendanceDatabase)
+  app.saveStudent({ number: '0001', name: 'Casey Sample' })
+  app.saveDailyAttendance(1, '2024-01-08', '08:00:00', null)
+  const sql = app.exportSqlBackup()
+  const payload = sql.slice(0, sql.lastIndexOf('-- SHA256 '))
+  const withChecksum = body => body + '-- SHA256 ' + createHash('sha256').update(body).digest('hex') + '\n'
+  assert.throws(() => stageSqlBackup('not a backup'), /database version/)
+  assert.throws(() => stageSqlBackup(sql.replace('version 5', 'version 12')), /database version/)
+  assert.throws(() => stageSqlBackup(sql.replace('0000', '0001').slice(0, -8)), /checksum/)
+  assert.throws(() => stageSqlBackup(withChecksum(payload.replace('INSERT INTO users',
+    "ATTACH DATABASE ':memory:' AS extra;\nINSERT INTO users"))), /unsupported SQL/)
+  const brokenRelationship = payload.replace(/(INSERT INTO attendances .*? VALUES \(1, )1,/, (_, prefix) => prefix + '999,')
+  assert.notEqual(brokenRelationship, payload)
+  assert.throws(() => stageSqlBackup(withChecksum(brokenRelationship)), /invalid data|integrity|relationship/)
+  const hash = open().prepare('SELECT password FROM users').pluck().get()
+  assert.throws(() => stageSqlBackup(withChecksum(payload.replace(Buffer.from(hash).toString('hex'),
+    Buffer.from('plaintext-fixture').toString('hex')))), /invalid data/)
+  assert.equal(app.snapshot().students[0].name, 'Casey Sample')
+  assert.equal(app.report(allDates).rows.length, 1)
+})
+
+test('restore rolls back a failed replacement and leaves a separate usable recovery backup', async t => {
+  const { filename, open } = fixture(t)
+  const app = open(AttendanceDatabase)
+  const raw = open()
+  app.saveStudent({ number: '0001', name: 'Snapshot student' })
+  const stage = stageSqlBackup(app.exportSqlBackup())
+  t.after(() => stage.close())
+  app.saveStudent({ id: 1, number: '0001', name: 'Current student' })
+  app.saveDailyAttendance(1, '2024-01-08', '08:00:00', null)
+  raw.exec("CREATE TRIGGER reject_replacement BEFORE INSERT ON attendees BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;")
+  const recovery = join(dirname(filename), 'failed-recovery.sql')
+  assert.throws(() => app.restoreSqlBackup(stage, recovery), /failed and rolled back/)
+  assert.equal(app.snapshot().students[0].name, 'Current student')
+  assert.equal(app.report(allDates).rows.length, 1)
+  assert.equal(app.verifyLocalUser('admin', 'admin').role, 'admin')
+  const before = await readSqlBackup(recovery)
+  t.after(() => before.close())
+  assert.equal(before.prepare('SELECT fname FROM attendees').pluck().get(), 'Current student')
+  assert.equal(before.prepare('SELECT count(*) FROM attendances').pluck().get(), 1)
+  assert.throws(() => app.restoreSqlBackup(stage, join(dirname(filename), 'missing-folder', 'snapshot.sql')), /recovery backup could not be created/)
+  assert.equal(app.snapshot().students[0].name, 'Current student')
+})
 
 test('attendee registration and edit validate identifiers and schedules and preserve legacy card assignments', t => {
   const { open } = fixture(t)
@@ -98,7 +196,7 @@ test('attendee registration and edit validate identifiers and schedules and pres
 test('v2 profile migration retains original attendee values, attendance, images and report attribution', t => {
   const { open, backups } = fixture(t)
   const raw = open()
-  raw.exec(schema.replace(attendeeProfileColumns.join(',\n    ') + ',', ''))
+  raw.exec(schemaV4.replace(attendeeProfileColumns.join(',\n    ') + ',', ''))
   raw.exec(timestampTriggers)
   raw.exec(`
     PRAGMA user_version = 2;
@@ -120,7 +218,7 @@ test('v2 profile migration retains original attendee values, attendance, images 
   assert.deepEqual(row, { id: 12, number: '0001', uid: '00AF', firstName: 'Casey', middleInitial: 'Á', lastName: 'Sample',
     name: 'Casey Á. Sample', suffix: '', attendeeType: null, phoneNumber: '09171234567', email: '', scheduleId: 4 })
   assert.equal(second.email, 'second@example.com')
-  assert.equal(raw.pragma('user_version', { simple: true }), 3)
+  assert.equal(raw.pragma('user_version', { simple: true }), 5)
   assert.deepEqual(raw.pragma('foreign_key_check'), [])
   assert.deepEqual(raw.prepare('SELECT * FROM attendances').get(), oldAttendance)
   assert.deepEqual(raw.prepare('SELECT * FROM images').get(), oldImage)
@@ -152,6 +250,55 @@ test('attendee deletion preserves archived attendance, images and class rosters'
   assert.equal(raw.prepare('SELECT count(*) FROM attendances').pluck().get(), 1)
   assert.equal(raw.prepare('SELECT count(*) FROM images').pluck().get(), 1)
   assert.deepEqual(app.snapshot().classes[0].studentIds, [2])
+})
+
+test('v3 upgrade preserves archived rows, images and attendance context while separating test rows', t => {
+  const { open, backups } = fixture(t)
+  const source = open()
+  source.exec(schemaV4.replace(/^    is_test .*\r?\n/m, '').replace('date_logged, is_test)', 'date_logged)'))
+  source.exec(`
+    PRAGMA user_version = 3;
+    INSERT INTO attendees (id, school_id, fname, lname) VALUES (8, '0008', 'Casey', 'Sample');
+    INSERT INTO attendances (id, attendee_id, date_logged, time_in, is_archived, updated_at)
+      VALUES (14, 8, '2024-01-08', '08:00:00', 1, '2024-01-08T00:00:00.000Z');
+    INSERT INTO images (id, attendance_id, date_logged, time, type) VALUES (20, 14, '2024-01-08', '08:00:00', 'time_in');
+    INSERT INTO settings (key, value)
+      VALUES ('ncis.desktop.attendance_context.14', '{"number":"0008","name":"Casey Sample","timeInRemark":"On Time"}');
+  `)
+  const original = source.prepare('SELECT * FROM attendances WHERE id = 14').get()
+  const app = open(AttendanceDatabase)
+  assert.equal(backups().length, 1)
+  assert.deepEqual(source.prepare('SELECT * FROM attendances WHERE id = 14').get(), { ...original, is_test: 0 })
+  assert.equal(source.prepare('SELECT attendance_id FROM images WHERE id = 20').pluck().get(), 14)
+  assert.equal(app.listArchived({ from: '', to: '', search: '0008', page: 1 }).rows[0].timeInRemark, 'On Time')
+  source.exec("INSERT INTO attendances (attendee_id, date_logged, is_test) VALUES (8, '2024-01-08', 1)")
+  app.restoreAttendance(14)
+  assert.deepEqual(source.pragma('foreign_key_check'), [])
+  assert.equal(app.report(allDates).rows.length, 1)
+})
+
+test('password changes validate the current password, rotate the hash and revoke remembered sign-in', t => {
+  const { open } = fixture(t)
+  const db = open(AttendanceDatabase)
+  const auth = new Authentication(db, {
+    isEncryptionAvailable: () => true,
+    encryptString: value => Buffer.from(value),
+    decryptString: value => value.toString(),
+  })
+  const next = { currentPassword: 'admin', newPassword: 'Sample-long-2026!', confirmation: 'Sample-long-2026!' }
+  assert.throws(() => auth.changePassword(next), /Sign in/)
+  assert.equal(auth.login({ username: 'admin', password: 'admin', remember: true }).remembered, true)
+  assert.throws(() => auth.changePassword({ ...next, confirmation: 'mismatch' }), /match/)
+  assert.throws(() => auth.changePassword({ ...next, newPassword: '123456789012', confirmation: '123456789012' }), /uppercase/)
+  assert.throws(() => auth.changePassword({ ...next, currentPassword: 'wrong' }), /incorrect/)
+  const oldVersion = db.adminCredentialVersion(1)
+  auth.changePassword(next)
+  assert.deepEqual(auth.status(), { authenticated: true, remembered: false })
+  assert.equal(db.readRememberedSession(), undefined)
+  assert.notEqual(db.adminCredentialVersion(1), oldVersion)
+  auth.logout()
+  assert.equal(auth.login({ username: 'admin', password: 'admin', remember: false }).authenticated, false)
+  assert.equal(auth.login({ username: 'admin', password: next.newPassword, remember: false }).authenticated, true)
 })
 
 test('schedule CRUD persists daily pairs and protects existing references and deleted rows', t => {
@@ -191,11 +338,11 @@ test('schedule CRUD persists daily pairs and protects existing references and de
   assert.throws(() => app.deleteSchedule(id), /not found/)
 })
 
-test('fresh schema has nine tables, is idempotent, and enforces identifiers, dates, flags and relationships', t => {
+test('fresh schema is idempotent and enforces identifiers, dates, flags and relationships', t => {
   const { open } = fixture(t)
   const db = open()
   initializeDatabase(db)
-  assert.deepEqual(tableNames(db), ['attendances', 'attendees', 'holidays', 'images', 'rfids', 'schedules', 'settings', 'users', 'years'])
+  assert.deepEqual(tableNames(db), ['attendances', 'attendees', 'holidays', 'images', 'issued_reports', 'rfids', 'schedules', 'settings', 'users', 'years'])
   assert.equal(db.pragma('foreign_keys', { simple: true }), 1)
   db.exec(`
     INSERT INTO schedules (title) VALUES ('Regular');
