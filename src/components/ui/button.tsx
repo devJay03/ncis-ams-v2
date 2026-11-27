@@ -3,12 +3,12 @@ import { cva, type VariantProps } from 'class-variance-authority'
 import type { ComponentProps } from 'react'
 import { cn } from '@/lib/utils'
 
-const buttonVariants = cva('inline-flex min-h-9 shrink-0 items-center justify-center gap-2 rounded-lg px-3.5 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:pointer-events-none disabled:opacity-50 [&_svg]:size-4', {
+const buttonVariants = cva('inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-lg px-3.5 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50 [&_svg]:size-4', {
   variants: {
     variant: {
-      default: 'bg-primary text-primary-foreground hover:bg-[#4633ba]',
-      outline: 'border border-border bg-white text-foreground hover:bg-[#f7f7fc]',
-      ghost: 'text-foreground hover:bg-[#f0effa]',
+      default: 'bg-primary text-primary-foreground hover:bg-(--accent-hover)',
+      outline: 'border border-input bg-card text-foreground hover:bg-secondary',
+      ghost: 'text-foreground hover:bg-secondary',
       destructive: 'bg-[#aa2742] text-white hover:bg-[#8f1d35]',
     },
   },

@@ -1,20 +1,20 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "rfid-attendance",
+  "productName": "NCIS-AMS",
   "version": "0.1.0",
-  "identifier": "com.tauri.dev",
+  "identifier": "local.ncis.ams",
   "build": {
-    "frontendDist": "../build",
-    "devUrl": "http://localhost:3000",
-    "beforeDevCommand": "npm run dev",
+    "frontendDist": "../dist",
+    "devUrl": "http://127.0.0.1:3000",
+    "beforeDevCommand": "npm run dev:frontend",
     "beforeBuildCommand": "npm run build"
   },
   "app": {
     "windows": [
       {
-        "title": "ncis-ams",
-        "width": 800,
-        "height": 600,
+        "title": "NCIS-AMS",
+        "width": 1280,
+        "height": 720,
         "resizable": true,
         "fullscreen": false
       }

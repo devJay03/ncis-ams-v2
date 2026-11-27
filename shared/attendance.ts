@@ -1,40 +1,86 @@
+import type { ScheduleInput, ScheduleRow } from './schedule'
+import type { AttendeeInput, AttendeeRow, AttendeeSaveResult, AttendeeType, Registration } from './attendee'
+
+export type TimeInRemark = 'On Time' | 'Late'
+export type TimeOutRemark = 'Undertime' | 'On Time' | 'Overtime'
+export function isLiveAttendanceHash(hash: string) {
+  return hash === '#/attendance' || hash === '#/attendance/live'
+}
+
+export type DailyAttendance = {
+  id: number
+  number: string
+  name: string
+  attendeeType: AttendeeType | null
+  scheduleTitle: string | null
+  scheduledIn: string | null
+  scheduledOut: string | null
+  timeIn: string | null
+  timeOut: string | null
+  timeInRemark: TimeInRemark | null
+  timeOutRemark: TimeOutRemark | null
+}
+
 export type Student = { id: number; number: string; name: string; uid: string | null }
 export type ClassGroup = { id: number; subject: string; section: string; studentIds: number[] }
-export type Session = { id: number; classId: number; subject: string; section: string; openedAt: string; rosterSize: number; present: number }
-export type RecordRow = { sessionId: number; subject: string; section: string; number: string; name: string; tappedAt: string }
+export type RecordRow = {
+  id: number
+  sessionId: number | null
+  subject: string
+  section: string
+  number: string
+  name: string
+  dateLogged: string
+  timeIn: string | null
+  timeOut: string | null
+  tappedAt: string | null
+}
 export type ReportFilters = { from: string; to: string; subject: string; section: string }
 export type Report = { rows: RecordRow[]; subjects: string[]; sections: string[] }
-export type ReaderStatus = { names: string[]; error: string | null }
+export type ReaderStatus =
+  | { state: 'checking' | 'missing'; names: string[]; error: null }
+  | { state: 'unavailable'; names: string[]; error: string }
+  | { state: 'ready'; names: string[]; error: null }
 export type ScanResult = {
-  kind: 'recorded' | 'duplicate' | 'unregistered' | 'outside' | 'inactive' | 'registration' | 'error'
+  kind: 'recorded' | 'unregistered' | 'error' | 'missing-schedule' | 'non-working-day' | 'unavailable'
   message: string
   uid: string | null
   tappedAt: string
   name?: string
+  attendanceId?: number
 }
-export type Registration = { studentId: number; uid: string | null }
 export type Snapshot = {
   students: Student[]
+  attendees: AttendeeRow[]
   classes: ClassGroup[]
-  session: Session | null
-  recent: RecordRow[]
+  schedules: ScheduleRow[]
+  attendanceDate: string
+  dailyAttendance: DailyAttendance[]
+  latestAttendanceId: number | null
   reader: ReaderStatus
   scan: ScanResult | null
   readerTaps: { uid: string | null; tappedAt: string }[]
   registration: Registration | null
 }
 
+export type LoginInput = { username: string; password: string; remember: boolean }
+export type SessionStatus = { authenticated: boolean; remembered: boolean }
+
 export type AttendanceApi = {
+  checkSession(): Promise<SessionStatus>
+  login(input: LoginInput): Promise<SessionStatus>
+  logout(): Promise<void>
   snapshot(): Promise<Snapshot>
-  saveStudent(input: { id?: number; number: string; name: string }): Promise<void>
-  saveClass(input: { id?: number; subject: string; section: string; studentIds: number[] }): Promise<void>
-  openSession(classId: number): Promise<void>
-  closeSession(sessionId: number): Promise<void>
-  startRegistration(studentId: number): Promise<void>
-  cancelRegistration(): Promise<void>
-  confirmRegistration(input: { studentId: number; uid: string }): Promise<void>
-  revokeCard(studentId: number): Promise<void>
-  reconnectReader(): Promise<void>
+  saveAttendee(input: AttendeeInput): Promise<AttendeeSaveResult>
+  deleteAttendee(id: number): Promise<void>
+  saveSchedule(input: ScheduleInput): Promise<void>
+  deleteSchedule(id: number): Promise<void>
+  startRegistration(input: { key: string; attempt: string; attendeeId?: number }): Promise<void>
+  cancelRescan(input: { key: string; attempt: string }): Promise<void>
+  cancelRegistration(key: string): Promise<void>
+  checkReader(): Promise<ReaderStatus>
+  reconnectReader(): Promise<ReaderStatus>
+  onReaderStatus(callback: (status: ReaderStatus) => void): () => void
   report(filters: ReportFilters): Promise<Report>
   exportReport(filters: ReportFilters): Promise<boolean>
   onChange(callback: () => void): () => void

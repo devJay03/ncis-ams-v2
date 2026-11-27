@@ -1,0 +1,4 @@
+interface:
+  display_name: "NCIS-AMS UI"
+  short_description: "Build consistent NCIS-AMS desktop screens"
+  default_prompt: "Use $ncis-ams-ui to implement the requested NCIS-AMS screen."

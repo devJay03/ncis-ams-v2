@@ -5,25 +5,24 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { errorText, localTime, type PageProps } from './app'
-import { EmptyState, PageHeading } from './session'
+import { EmptyState } from '@/components/empty-state'
+import { PageBanner } from '@/components/desktop-layout'
 
 const emptyFilters: ReportFilters = { from: '', to: '', subject: '', section: '' }
 
-export function ReportsPage({ state, run, busy }: PageProps) {
+export function ReportsPage({ api, run, busy }: PageProps) {
   const [filters, setFilters] = useState(emptyFilters)
   const [result, setResult] = useState<Report>({ rows: [], subjects: [], sections: [] })
   const [applied, setApplied] = useState<ReportFilters | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [exported, setExported] = useState(false)
-  const sessionId = state.session?.id
-  const present = state.session?.present
 
   useEffect(() => {
     let current = true
     setLoading(true)
     setError(null)
-    void window.attendance.report(filters).then(report => {
+    void api.report(filters).then(report => {
       if (current) {
         setResult(report)
         setApplied(filters)
@@ -34,7 +33,7 @@ export function ReportsPage({ state, run, busy }: PageProps) {
       if (current) setLoading(false)
     })
     return () => { current = false }
-  }, [filters, sessionId, present])
+  }, [api, filters])
 
   function change(key: keyof ReportFilters, value: string) {
     setExported(false)
@@ -43,9 +42,9 @@ export function ReportsPage({ state, run, busy }: PageProps) {
   const exportable = applied === filters && !loading && !error && result.rows.length > 0
 
   return <>
-    <PageHeading title="Attendance reports" subtitle="Review recorded check-ins and export the filtered results for Excel."
+    <PageBanner title="Reports" subtitle="Review recorded check-ins and export the filtered results for Excel."
       action={<Button disabled={!exportable || busy} onClick={() => void run(async () => {
-        setExported(await window.attendance.exportReport(filters))
+        setExported(await api.exportReport(filters))
       })}><Download aria-hidden /> Export CSV</Button>} />
     <Card className="editor">
       <div className="editor-heading"><h2>Filters</h2><Button variant="ghost" onClick={() => { setFilters(emptyFilters); setExported(false) }}>Clear filters</Button></div>
@@ -67,21 +66,22 @@ export function ReportsPage({ state, run, busy }: PageProps) {
         {exported && <span className="pill pill-green" role="status">CSV saved</span>}
       </div>
       {applied === filters && !error && (result.rows.length ? <div className="table-scroll"><table>
-        <thead><tr><th>Student</th><th>Student number</th><th>Subject</th><th>Section</th><th>Session</th><th>Tap time</th></tr></thead>
-        <tbody>{result.rows.map(row => <tr key={`${row.sessionId}/${row.number}`}>
-          <td><strong>{row.name}</strong></td><td>{row.number}</td><td>{row.subject}</td><td>{row.section}</td><td>{row.sessionId}</td>
-          <td className="tap-date"><time dateTime={row.tappedAt}>{new Date(row.tappedAt).toLocaleDateString('en-PH', { dateStyle: 'medium' })} · {localTime(row.tappedAt)}</time></td>
+        <thead><tr><th>Student</th><th>Student number</th><th>Subject</th><th>Section</th><th>Session</th><th>Date</th><th>Time in</th><th>Time out</th></tr></thead>
+        <tbody>{result.rows.map(row => <tr key={row.id}>
+          <td><strong>{row.name}</strong></td><td>{row.number}</td><td>{row.subject}</td><td>{row.section}</td><td>{row.sessionId ?? '—'}</td>
+          <td className="tap-date"><time dateTime={row.dateLogged}>{row.dateLogged}</time></td>
+          <td>{row.timeIn ?? '—'}</td><td>{row.timeOut ?? '—'}</td>
         </tr>)}</tbody>
       </table></div> : <EmptyState icon={<ChartNoAxesColumn size={22} aria-hidden />} title="No attendance records" description="Records appear here when a student checks in. Adjust the filters to see other dates or classes." />)}
     </Card>
   </>
 }
 
-export function ReaderPage({ state, run, busy }: PageProps) {
-  const { reader, readerTaps, session } = state
+export function ReaderPage({ state, api, run, busy }: PageProps) {
+  const { reader, readerTaps } = state
   return <>
-    <PageHeading title="Card reader" subtitle="Check the USB reader connection and test student ID cards."
-      action={<Button variant="outline" disabled={busy} onClick={() => void run(() => window.attendance.reconnectReader())}><RotateCw aria-hidden /> Reconnect reader</Button>} />
+    <PageBanner title="Reader diagnostics" subtitle="Check the USB reader connection and test student ID cards."
+      action={<Button variant="outline" disabled={busy} onClick={() => void run(() => api.reconnectReader())}><RotateCw aria-hidden /> Reconnect reader</Button>} />
     <Card className="editor">
       <div className="panel-heading">
         <span className="panel-icon"><Usb size={20} aria-hidden /></span>
@@ -89,7 +89,6 @@ export function ReaderPage({ state, run, busy }: PageProps) {
         <span className={reader.names.length ? 'pill pill-green status-right' : 'pill status-right'}><i />{reader.names.length ? 'Connected' : 'Disconnected'}</span>
       </div>
       <p className="subtle reader-help">{reader.error ?? 'The ACS ACR122U supports compatible 13.56 MHz cards. Remove and tap the same card several times, then compare its UIDs below.'}</p>
-      {session && <p className="table-note">Attendance scanning is active. End the current session before testing cards.</p>}
     </Card>
     <Card>
       <div className="table-toolbar"><div><h2>Recent reader taps</h2><p>Last 10 scans since the app opened</p></div></div>
