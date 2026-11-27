@@ -1,0 +1,67 @@
+{
+  "name": "rfid-attendance",
+  "productName": "RFID Attendance",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline RFID attendance for Windows classrooms",
+  "author": "RFID Attendance",
+  "main": "dist-electron/electron/main.js",
+  "scripts": {
+    "postinstall": "node scripts/prepare-pcsc.cjs && electron-builder install-app-deps",
+    "dev": "npm run build && electron .",
+    "build": "tsc -p tsconfig.electron.json && tsc -p tsconfig.json && vite build",
+    "dist": "npm run build && electron-builder --win nsis --x64 --publish never",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "better-sqlite3": "13.2.0",
+    "nfc-pcsc": "0.8.1",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@fontsource-variable/inter": "^5.2.0",
+    "@radix-ui/react-slot": "^1.2.4",
+    "@tailwindcss/vite": "^4.1.0",
+    "@tauri-apps/cli": "^2.12.6",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.7.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "electron": "45.5.0",
+    "electron-builder": "26.18.1",
+    "lucide-react": "^0.577.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tailwind-merge": "^3.0.0",
+    "tailwindcss": "^4.1.0",
+    "typescript": "~5.9.3",
+    "vite": "^6.4.6"
+  },
+  "build": {
+    "appId": "local.rfid.attendance",
+    "productName": "RFID Attendance",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "**/*.node"
+    ],
+    "win": {
+      "target": "nsis",
+      "signExecutable": false
+    },
+    "nsis": {
+      "artifactName": "RFID-Attendance-Setup.exe",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}
