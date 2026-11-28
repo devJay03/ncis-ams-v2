@@ -1,13 +1,13 @@
 import Database from 'better-sqlite3'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { z } from 'zod'
 import { attendanceClock } from '../shared/attendance-time'
 import { isStoredPasswordHash, localPasswordHash } from './password'
-import { approvedTables, issuedReportsTable, issuedReportTriggers, schema, schemaV4, schemaVersion, timestampTriggers } from './schema'
+import { approvedTables, issuedReportsTable, issuedReportTriggers, schema, schemaV4, schemaV5, schemaV6, schemaVersion, timestampTriggers } from './schema'
 import { attendanceContextCleanup, attendanceContextPrefix, sessionStateKey } from './session-state'
 import { validateIssuedOjtSnapshot } from './issued-ojt-reports'
 
@@ -23,6 +23,11 @@ const backupFooter = (version: number, extraTriggers = '') =>
   `${timestampTriggers.trim()}\n${attendanceContextCleanup.trim()}\n${extraTriggers}PRAGMA user_version = ${version};\nCOMMIT;\n`
 const header = backupHeader(schemaVersion, schema)
 const footer = backupFooter(schemaVersion, issuedReportTriggers.trim() + '\n')
+const legacyFormats = [
+  { version: 4, header: backupHeader(4, schemaV4), footer: backupFooter(4) },
+  { version: 5, header: backupHeader(5, schemaV5), footer: backupFooter(5, issuedReportTriggers.trim() + '\n') },
+  { version: 6, header: backupHeader(6, schemaV6), footer: backupFooter(6, issuedReportTriggers.trim() + '\n') },
+]
 const checksumLabel = '-- SHA256 '
 const maxBytes = 128 * 1024 * 1024
 const fileDecoder = new TextDecoder('utf-8', { fatal: true })
@@ -44,6 +49,8 @@ const sessionSetting = z.strictObject({
     roster: z.array(historicalRoster),
   }).nullish(),
   lastSessionId: identifier.optional(),
+  // Older desktop databases can retain the last daily session marker.
+  daily: z.strictObject({ id: identifier, openedAt: z.string() }).nullish(),
 })
 const contextSetting = z.strictObject({
   sessionId: identifier.nullish(),
@@ -56,6 +63,7 @@ const contextSetting = z.strictObject({
 
 const productionFilters: Partial<Record<Table, string>> = {
   attendances: 'WHERE is_test = 0',
+  holidays: 'WHERE is_test = 0',
   images: 'WHERE attendance_id IN (SELECT id FROM attendances WHERE is_test = 0)',
   settings: `WHERE key = '${sessionStateKey}' OR key IN (
     SELECT '${attendanceContextPrefix}' || id FROM attendances WHERE is_test = 0
@@ -76,18 +84,24 @@ function createStagingDatabase() {
 
 // The template supplies the canonical column order, including for installations
 // upgraded from a version that appended columns in a different order.
+function insertLayout(table: Table, columns: Column[]) {
+  const prefix = `INSERT INTO ${table} (${columns.map(({ name }) => name).join(', ')}) VALUES (`
+  return { columns, prefix, insert: prefix + columns.map(() => '?').join(', ') + ')' }
+}
+
 const layouts = (() => {
   const template = createStagingDatabase()
   try {
     return new Map(approvedTables.map(table => {
       const columns = template.pragma(`table_info(${table})`) as Column[]
-      const prefix = `INSERT INTO ${table} (${columns.map(({ name }) => name).join(', ')}) VALUES (`
-      return [table, { columns, prefix, insert: prefix + columns.map(() => '?').join(', ') + ')' }]
+      return [table, insertLayout(table, columns)]
     }))
   } finally {
     template.close()
   }
 })()
+const legacyAttendeeLayout = insertLayout('attendees', layouts.get('attendees')!.columns.filter(column => column.name !== 'status'))
+const legacyHolidayLayout = insertLayout('holidays', layouts.get('holidays')!.columns.slice(0, 9))
 
 function rows(db: Database.Database, table: Table, productionOnly = false) {
   const { columns } = layouts.get(table)!
@@ -120,7 +134,8 @@ function decode(value: string, column: Column): Value {
 function validateSetting(key: unknown, value: unknown) {
   if (typeof key !== 'string' || typeof value !== 'string') throw new Error(restoreError)
   const format = key === sessionStateKey ? sessionSetting : contextSetting
-  if (!format.safeParse(JSON.parse(value)).success) throw new Error(restoreError)
+  const result = format.safeParse(JSON.parse(value))
+  if (!result.success) throw new Error(restoreError, { cause: result.error })
 }
 
 export function backupFilename(now = new Date()) {
@@ -142,8 +157,9 @@ export function exportSqlBackup(db: Database.Database) {
       if (table === 'settings') {
         try {
           validateSetting(row[keyIndex], row[valueIndex])
-        } catch {
-          throw new Error('Invalid attendance or roster settings prevented the SQL backup.')
+        } catch (error) {
+          const setting = row[keyIndex] === sessionStateKey ? 'session state' : 'attendance context'
+          throw new Error(`Invalid ${setting} settings prevented the SQL backup.`, { cause: error })
         }
       }
       const line = prefix + columns.map((column, index) => encode(row[index], column)).join(', ') + ');\n'
@@ -156,13 +172,13 @@ export function exportSqlBackup(db: Database.Database) {
   return sql + checksumLabel + checksum(sql) + '\n'
 }
 
-function validateDatabase(db: Database.Database) {
+export function validateDatabase(db: Database.Database) {
   if (db.pragma('integrity_check', { simple: true }) !== 'ok' || (db.pragma('foreign_key_check') as unknown[]).length) {
     throw new Error('The database did not pass its integrity and relationship checks.')
   }
 }
 
-function validateSnapshot(stage: Database.Database) {
+export function validateSnapshot(stage: Database.Database, complete = false) {
   validateDatabase(stage)
   const users = stage.prepare('SELECT id, username, password, role, is_active AS active FROM users').safeIntegers()
   let canSignIn = false
@@ -173,7 +189,8 @@ function validateSnapshot(stage: Database.Database) {
         user.username.length > 0 && user.username.length <= 160) canSignIn = true
   }
   if (!canSignIn) throw new Error('The backup must contain an active administrator account supported by this app.')
-  if (stage.prepare('SELECT 1 FROM attendances WHERE is_test <> 0 LIMIT 1').get()) throw new Error(restoreError)
+  if (!complete && (stage.prepare('SELECT 1 FROM attendances WHERE is_test <> 0 LIMIT 1').get() ||
+      stage.prepare('SELECT 1 FROM holidays WHERE is_test <> 0 LIMIT 1').get())) throw new Error(restoreError)
   for (const issue of stage.prepare(`
     SELECT snapshot, period_from AS "from", period_to AS "to", ojt_count AS count FROM issued_reports
   `).iterate() as Iterable<{ snapshot: string; from: string; to: string; count: number }>) {
@@ -185,6 +202,7 @@ function validateSnapshot(stage: Database.Database) {
   }
   const allowedContext = stage.prepare('SELECT 1 FROM attendances WHERE id = ? AND ? || id = ?')
   for (const { key, value } of stage.prepare('SELECT key, value FROM settings').iterate() as Iterable<{ key: string; value: string }>) {
+    if (complete && key !== sessionStateKey && !key.startsWith(attendanceContextPrefix)) continue
     if (key !== sessionStateKey) {
       const id = key.startsWith(attendanceContextPrefix) ? key.slice(attendanceContextPrefix.length) : ''
       if (!/^-?(?:0|[1-9]\d{0,18})$/.test(id) || !allowedContext.get(BigInt(id), attendanceContextPrefix, key)) {
@@ -198,12 +216,12 @@ function validateSnapshot(stage: Database.Database) {
 export function stageSqlBackup(source: string): Database.Database {
   const content = source.replaceAll('\r\n', '\n')
   if (Buffer.byteLength(content) > maxBytes) throw new Error('The SQL backup exceeds the 128 MiB backup limit.')
-  const legacy = content.startsWith(versionHeader(4))
+  const legacy = legacyFormats.find(format => content.startsWith(versionHeader(format.version)))
   if (!legacy && !content.startsWith(versionHeader(schemaVersion))) {
     throw new Error('Select an NCIS-AMS SQL backup for this database version.')
   }
-  const expectedHeader = legacy ? backupHeader(4, schemaV4) : header
-  const expectedFooter = legacy ? backupFooter(4) : footer
+  const expectedHeader = legacy?.header ?? header
+  const expectedFooter = legacy?.footer ?? footer
   const checksumAt = content.lastIndexOf('\n' + checksumLabel) + 1
   const payload = content.slice(0, checksumAt)
   if (!checksumAt || content.slice(checksumAt).trimEnd() !== checksumLabel + checksum(payload)) {
@@ -214,7 +232,11 @@ export function stageSqlBackup(source: string): Database.Database {
   const stage = createStagingDatabase()
   try {
     stage.transaction(() => {
-      const statements = new Map([...layouts].map(([table, layout]) => [table, stage.prepare(layout.insert)]))
+      const importLayouts = new Map(layouts)
+      if (legacy) importLayouts.set('holidays', legacyHolidayLayout)
+      if (legacy && legacy.version < 6) importLayouts.set('attendees', legacyAttendeeLayout)
+      if (legacy?.version === 4) importLayouts.delete(issuedReportsTable)
+      const statements = new Map([...importLayouts].map(([table, layout]) => [table, stage.prepare(layout.insert)]))
       const end = payload.length - expectedFooter.length
       let start = expectedHeader.length
       while (start < end) {
@@ -223,8 +245,8 @@ export function stageSqlBackup(source: string): Database.Database {
         const line = payload.slice(start, newline)
         start = newline + 1
         const table = /^INSERT INTO ([a-z_]+) /.exec(line)?.[1] as Table
-        const layout = layouts.get(table)
-        if (!layout || (legacy && table === issuedReportsTable) || !line.startsWith(layout.prefix) || !line.endsWith(');')) {
+        const layout = importLayouts.get(table)
+        if (!layout || !line.startsWith(layout.prefix) || !line.endsWith(');')) {
           throw new Error(restoreError)
         }
         const values = line.slice(layout.prefix.length, -2).split(', ')
@@ -269,7 +291,7 @@ export async function readSqlBackup(filename: string) {
   }
 }
 
-function protectWindowsBackup(filename: string) {
+export function protectWindowsBackup(filename: string) {
   if (process.platform !== 'win32') return
   const system = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
   try {
@@ -293,7 +315,6 @@ function protectWindowsBackup(filename: string) {
 export function writeSqlBackup(filename: string, sql: string) {
   const temporary = join(dirname(filename), `.${basename(filename)}.${randomUUID()}.tmp`)
   const descriptor = openSync(temporary, 'wx', 0o600)
-  let renamed = false
   try {
     try {
       protectWindowsBackup(temporary)
@@ -303,28 +324,28 @@ export function writeSqlBackup(filename: string, sql: string) {
       closeSync(descriptor)
     }
     renameSync(temporary, filename)
-    renamed = true
-  } finally {
-    if (!renamed) unlinkSync(temporary)
+  } catch (error) {
+    try {
+      unlinkSync(temporary)
+    } catch (cleanupError) {
+      console.error('Could not remove the temporary SQL backup', temporary, cleanupError)
+    }
+    throw error
   }
 }
 
 export function restoreSqlBackup(db: Database.Database, stage: Database.Database, recoveryFile: string) {
   let recoverySaved = false
   try {
+    mkdirSync(dirname(recoveryFile), { recursive: true, mode: 0o700 })
     db.transaction(() => {
-      writeSqlBackup(recoveryFile, exportSqlBackup(db))
+      // Hold the write lock while taking the recovery snapshot and applying the replacement.
+      // Reading through this connection includes committed changes in the WAL.
+      const recovery = exportSqlBackup(db)
+      stageSqlBackup(recovery).close()
+      writeSqlBackup(recoveryFile, recovery)
       recoverySaved = true
-      for (const table of [...approvedTables].reverse()) {
-        if (table !== issuedReportsTable) db.prepare(`DELETE FROM ${table}`).run()
-      }
-      for (const [table, { insert }] of layouts) {
-        if (table === issuedReportsTable) continue
-        const save = db.prepare(insert)
-        for (const row of rows(stage, table)) save.run(...row)
-      }
-      mergeIssuedReports(db, stage)
-      validateDatabase(db)
+      replaceBackupData(db, stage, false)
     }).immediate()
   } catch (error) {
     throw new Error(recoverySaved
@@ -333,7 +354,43 @@ export function restoreSqlBackup(db: Database.Database, stage: Database.Database
   }
 }
 
-class IssuanceConflict extends Error {}
+export function validateBackupSchema(db: Database.Database) {
+  const tables = db.pragma('table_list') as { schema: string; name: string; type: string }[]
+  if (db.pragma('user_version', { simple: true }) !== schemaVersion) {
+    throw new Error('Select a SQLite backup created with the current NCIS-AMS database version.')
+  }
+  for (const [table, { columns }] of layouts) {
+    const actual = db.pragma(`table_xinfo(${table})`) as (Column & { hidden: number })[]
+    if (!tables.some(entry => entry.schema === 'main' && entry.name === table && entry.type === 'table') ||
+        actual.length !== columns.length || !columns.every(column =>
+          actual.some(other => other.name === column.name && other.type.toUpperCase() === column.type && other.hidden === 0))) {
+      throw new Error(`The SQLite backup has an incompatible ${table} table.`)
+    }
+  }
+}
+
+export function replaceBackupData(db: Database.Database, stage: Database.Database, complete: boolean) {
+  if (complete) clearIssuedReports(db)
+  for (const table of [...approvedTables].reverse()) {
+    if (table !== issuedReportsTable) db.prepare(`DELETE FROM ${table}`).run()
+  }
+  for (const [table, { insert }] of layouts) {
+    if (!complete && table === issuedReportsTable) continue
+    const save = db.prepare(insert)
+    for (const row of rows(stage, table)) save.run(...row)
+  }
+  if (!complete) mergeIssuedReports(db, stage)
+  validateDatabase(db)
+}
+
+export function clearIssuedReports(db: Database.Database) {
+  // The delete guard remains installed for application writes. DDL and deletes
+  // here run in the same transaction and roll back together.
+  db.exec('DROP TRIGGER IF EXISTS ncis_issued_reports_no_delete; DELETE FROM issued_reports;')
+  db.exec(issuedReportTriggers.replaceAll('CREATE TRIGGER ', 'CREATE TRIGGER IF NOT EXISTS '))
+}
+
+export class IssuanceConflict extends Error {}
 
 function mergeIssuedReports(db: Database.Database, stage: Database.Database) {
   // Local IDs are storage keys. The reference is the immutable identity across backups.

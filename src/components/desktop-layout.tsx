@@ -1,17 +1,17 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
+import { Fragment, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import {
-  BriefcaseBusiness, CalendarClock, CalendarDays, ChartNoAxesColumn, ChevronRight, ContactRound, FileText, GraduationCap, LayoutDashboard,
-  LogOut, Moon, PanelLeft, ScanLine, Settings, Sun, Usb, Users, X,
+  CalendarClock, CalendarDays, ChartNoAxesColumn, ChevronRight, ContactRound, DatabaseBackup, LayoutDashboard,
+  LogOut, Moon, PanelLeftClose, PanelLeftOpen, ScanLine, Settings, Sun, Usb, Users,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { ScrollControls } from '@/components/scroll-controls'
 import { attendanceTimeZone } from '../../shared/attendance-time'
 import { isLiveAttendanceHash } from '../../shared/attendance'
 import { DeveloperClock, useApplicationTime } from '@/components/developer-clock'
 
 const reportsMenu = { title: 'Reports', icon: ChartNoAxesColumn, items: [
-  { id: 'reports/ojt-weekly', title: 'OJT Report', icon: FileText },
-  { id: 'reports/faculty', title: 'Faculty Report', icon: GraduationCap },
-  { id: 'reports/staff', title: 'Staff Report', icon: BriefcaseBusiness },
+  { id: 'reports/ojt-weekly', title: 'OJT Report' },
+  { id: 'reports/faculty-staff', title: 'Faculty & Staff Report' },
 ] } as const
 
 const groups = [
@@ -21,10 +21,13 @@ const groups = [
     { id: 'schedules', title: 'Schedules', icon: CalendarClock },
   ] },
   { title: 'Attendance', items: [
-    { id: 'attendance', title: 'Attendance', icon: ScanLine },
+    { id: 'holiday-events', title: 'Holiday & Events', icon: CalendarDays },
     reportsMenu,
   ] },
-  { title: 'System', items: [{ id: 'settings', title: 'Settings', icon: Settings }] },
+  { title: 'System', items: [
+    { id: 'backups', title: 'Backups', icon: DatabaseBackup },
+    { id: 'settings', title: 'Settings', icon: Settings },
+  ] },
 ] as const
 
 type NavigationItem = typeof groups[number]['items'][number]
@@ -32,15 +35,17 @@ type NavigationLink = Extract<NavigationItem, { id: string }> | typeof reportsMe
 const navigationItems: NavigationItem[] = groups.flatMap(group => [...group.items])
 const destinations = [
   ...navigationItems.flatMap<NavigationLink>(item => 'items' in item ? item.items : [item]),
+  { id: 'attendance', title: 'Attendance', icon: ScanLine },
   { id: 'reader', title: 'Reader diagnostics', icon: Usb },
 ] as const
 type ScheduleEditPage = `schedules/${number}/edit`
-type AttendeeEditPage = `attendees/${number}/edit`
-type OjtWeeklyDetailPage = `reports/ojt-weekly/${string}`
-export type Page = typeof destinations[number]['id'] | 'schedules/new' | ScheduleEditPage | 'attendees/new' | AttendeeEditPage | OjtWeeklyDetailPage
+type AttendeeRecordsPage = `attendees/${number}/records`
+type WeeklyDetailPage = `reports/ojt-weekly/${string}`
+type CutoffDetailPage = `reports/faculty-staff/${string}`
+export type Page = typeof destinations[number]['id'] | 'schedules/new' | ScheduleEditPage | AttendeeRecordsPage | WeeklyDetailPage | CutoffDetailPage
 type Theme = 'dark' | 'light'
 const themeKey = 'ncis-ams-theme'
-export const legacyReportsHash = '#/reports'
+const sidebarKey = 'ncis-ams-sidebar'
 
 export function readTheme(): Theme {
   return localStorage.getItem(themeKey) === 'light' ? 'light' : 'dark'
@@ -54,21 +59,30 @@ export function isScheduleEditPage(page: string): page is ScheduleEditPage {
   return /^schedules\/[1-9]\d*\/edit$/.test(page)
 }
 
-export function isAttendeeEditPage(page: string): page is AttendeeEditPage {
-  return /^attendees\/[1-9]\d*\/edit$/.test(page)
+export function isAttendeeRecordsPage(page: string): page is AttendeeRecordsPage {
+  return /^attendees\/[1-9]\d*\/records$/.test(page)
 }
 
-export function isOjtWeeklyDetailPage(page: string): page is OjtWeeklyDetailPage {
+export function isWeeklyDetailPage(page: string): page is WeeklyDetailPage {
   return /^reports\/ojt-weekly\/\d{4}-\d{2}-\d{2}$/.test(page)
+}
+
+export function isCutoffDetailPage(page: string): page is CutoffDetailPage {
+  return /^reports\/faculty-staff\/\d{4}-\d{2}-\d{2}$/.test(page)
+}
+
+export function legacyReportDestination(hash: string): Page | undefined {
+  if (hash === '#/reports') return 'reports/ojt-weekly'
+  if (/^#\/reports\/(faculty|staff)(\/\d{4}-\d{2}-\d{2})?$/.test(hash)) return 'reports/faculty-staff'
 }
 
 export function pageFromLocation(): Page {
   const page = window.location.hash.slice(2)
-  if (window.location.hash === legacyReportsHash) return 'reports/ojt-weekly'
+  const legacy = legacyReportDestination(window.location.hash)
+  if (legacy) return legacy
   if (isLiveAttendanceHash(window.location.hash)) return 'attendance'
   if (pageHref('schedules/new') === window.location.hash) return 'schedules/new'
-  if (pageHref('attendees/new') === window.location.hash) return 'attendees/new'
-  if ((isScheduleEditPage(page) || isAttendeeEditPage(page) || isOjtWeeklyDetailPage(page)) &&
+  if ((isScheduleEditPage(page) || isAttendeeRecordsPage(page) || isWeeklyDetailPage(page) || isCutoffDetailPage(page)) &&
       pageHref(page) === window.location.hash) return page
   return destinations.find(item => pageHref(item.id) === window.location.hash)?.id ?? 'dashboard'
 }
@@ -76,10 +90,10 @@ export function pageFromLocation(): Page {
 export function pageTitle(page: Page) {
   if (page === 'schedules/new') return 'Add Schedule'
   if (isScheduleEditPage(page)) return 'Edit Schedule'
-  if (page === 'attendees/new') return 'Add Attendee'
-  if (isAttendeeEditPage(page)) return 'Edit Attendee'
+  if (isAttendeeRecordsPage(page)) return 'Attendance History'
   if (page === 'reports/ojt-weekly') return 'OJT Weekly Reports'
-  if (isOjtWeeklyDetailPage(page)) return 'OJT Weekly Report'
+  if (isWeeklyDetailPage(page)) return 'OJT Weekly Report'
+  if (isCutoffDetailPage(page)) return 'Faculty & Staff Cutoff Report'
   return destinations.find(item => item.id === page)!.title
 }
 
@@ -100,12 +114,16 @@ export function DesktopLayout({ page, navigate, hasReader, busy, logout, clockOf
   children: ReactNode
 }) {
   const [theme, setTheme] = useState(readTheme)
+  const [sidebarExpanded, setSidebarExpanded] = useState(() => {
+    const saved = localStorage.getItem(sidebarKey)
+    return saved === null ? window.matchMedia('(min-width: 761px)').matches : saved === 'expanded'
+  })
   const reportActive = page.startsWith('reports/')
   const [reportsOpen, setReportsOpen] = useState(reportActive)
   const today = useApplicationTime(null, 30_000)
-  const drawer = useRef<HTMLDialogElement>(null)
-  const narrowNavigation = useRef<HTMLButtonElement>(null)
+  const navigationToggle = useRef<HTMLButtonElement>(null)
   const main = useRef<HTMLElement>(null)
+  useLayoutEffect(() => { main.current?.scrollTo({ top: 0 }) }, [page])
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme
     localStorage.setItem(themeKey, theme)
@@ -115,87 +133,70 @@ export function DesktopLayout({ page, navigate, hasReader, busy, logout, clockOf
     if (reportActive) setReportsOpen(true)
   }, [page, reportActive])
 
-  useEffect(() => {
-    const wide = window.matchMedia('(min-width: 1200px)')
-    const closeAtWideWidth = () => { if (wide.matches) drawer.current?.close() }
-    wide.addEventListener('change', closeAtWideWidth)
-    return () => wide.removeEventListener('change', closeAtWideWidth)
-  }, [])
+  function toggleSidebar() {
+    const expanded = !sidebarExpanded
+    localStorage.setItem(sidebarKey, expanded ? 'expanded' : 'collapsed')
+    setSidebarExpanded(expanded)
+  }
 
-  async function follow(event: MouseEvent<HTMLAnchorElement>, next: Page, inDrawer = false) {
+  async function follow(event: MouseEvent<HTMLAnchorElement>, next: Page) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
     event.preventDefault()
     if (busy || !await navigate(next)) return
-    if (inDrawer) drawer.current?.close('navigate')
-    else main.current?.focus()
+    main.current?.focus()
   }
 
-  function navigationLink({ id, title, icon: Icon }: NavigationLink, inDrawer: boolean) {
+  function navigationLink(item: NavigationLink) {
+    const { id, title } = item
+    const Icon = 'icon' in item ? item.icon : null
     return <a key={id} className="nav-item" href={pageHref(id)} title={title}
       aria-current={page === id ? 'page' : page.startsWith(`${id}/`) ? 'location' : undefined}
       aria-disabled={busy || undefined}
-      onClick={event => void follow(event, id, inDrawer)}>
-      <Icon aria-hidden /><span>{title}</span>
+      onClick={event => void follow(event, id)}>
+      {Icon && <Icon aria-hidden />}<span>{title}</span>
     </a>
   }
 
-  function navigation(inDrawer: boolean) {
-    const submenuId = inDrawer ? 'drawer-reports-menu' : 'sidebar-reports-menu'
-    return <nav className="navigation" aria-label="Workspace">
+  function navigation() {
+    return <nav className="navigation" aria-label="Workspace" tabIndex={0}>
       {groups.map(group => <div className="nav-group" key={group.title}>
         <p className="nav-group-label">{group.title}</p>
         {group.items.map(item => 'items' in item ? <Fragment key={item.title}>
           <Button variant="ghost" className="nav-item nav-trigger" title={item.title}
-            aria-expanded={reportsOpen} aria-controls={submenuId} data-active={reportActive || undefined}
+            aria-expanded={reportsOpen} aria-controls="sidebar-reports-menu" data-active={reportActive || undefined}
             onClick={() => setReportsOpen(open => !open)}>
             <item.icon aria-hidden /><span>{item.title}</span><ChevronRight className="nav-chevron" aria-hidden />
           </Button>
-          <ul className="nav-submenu" id={submenuId} hidden={!reportsOpen}>
-            {item.items.map(child => <li key={child.id}>{navigationLink(child, inDrawer)}</li>)}
+          <ul className="nav-submenu" id="sidebar-reports-menu" hidden={!reportsOpen}>
+            {item.items.map(child => <li key={child.id}>{navigationLink(child)}</li>)}
           </ul>
-        </Fragment> : navigationLink(item, inDrawer))}
+        </Fragment> : navigationLink(item))}
       </div>)}
     </nav>
   }
 
-  return <div className="shell">
+  const sidebarToggleLabel = sidebarExpanded ? 'Collapse sidebar' : 'Expand sidebar'
+  return <div className="shell" data-sidebar-expanded={sidebarExpanded}>
     <button className="skip-link" onClick={() => main.current?.focus()}>Skip to content</button>
-    <aside className="sidebar">
-      <div className="brand">
+    <aside id="workspace-sidebar" className="sidebar" hidden={!sidebarExpanded}>
+      <div className="brand" onDoubleClick={() => { toggleSidebar(); navigationToggle.current?.focus() }}>
         <span className="brand-mark"><ContactRound size={22} aria-hidden /></span>
         <span className="brand-copy"><strong>NCIS-AMS</strong><small>Attendance Management System</small></span>
       </div>
-      {navigation(false)}
+      {navigation()}
+      <footer className="sidebar-footer">
+        <Button variant="destructive" className="sidebar-logout" disabled={busy} onClick={logout}>
+          <LogOut aria-hidden /> <span>Log out</span>
+        </Button>
+      </footer>
     </aside>
-    <dialog ref={drawer} id="navigation-drawer" className="navigation-drawer" aria-label="Workspace navigation"
-      onClose={event => {
-        if (event.currentTarget.returnValue === 'navigate' || !narrowNavigation.current?.getClientRects().length) {
-          main.current?.focus()
-        } else {
-          narrowNavigation.current.focus()
-        }
-      }}
-      onClick={event => { if (event.target === event.currentTarget) event.currentTarget.close() }}>
-      <div className="drawer-body">
-        <div className="drawer-header">
-          <strong>NCIS-AMS</strong>
-          <Button className="icon-button" variant="ghost" aria-label="Close navigation" onClick={() => drawer.current?.close()}><X aria-hidden /></Button>
-        </div>
-        {navigation(true)}
-      </div>
-    </dialog>
     <div className="workspace">
       <header className="topbar">
         <div className="header-location">
-          <Button ref={narrowNavigation} className="icon-button navigation-toggle" variant="ghost"
-            aria-label="Open navigation" aria-haspopup="dialog" aria-controls="navigation-drawer"
-            onClick={() => {
-              if (drawer.current) {
-                drawer.current.returnValue = ''
-                drawer.current.showModal()
-              }
-            }}>
-            <PanelLeft aria-hidden />
+          <Button ref={navigationToggle} className="icon-button" variant="ghost"
+            aria-label={sidebarToggleLabel} title={sidebarToggleLabel} aria-expanded={sidebarExpanded}
+            aria-controls="workspace-sidebar" onClick={toggleSidebar}>
+            {sidebarExpanded ? <PanelLeftClose aria-hidden /> : <PanelLeftOpen aria-hidden />}
           </Button>
           <span>{pageTitle(page)}</span>
         </div>
@@ -212,12 +213,15 @@ export function DesktopLayout({ page, navigate, hasReader, busy, logout, clockOf
             onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
             {theme === 'dark' ? <Sun aria-hidden /> : <Moon aria-hidden />}
           </Button>
-          <Button variant="outline" disabled={busy} onClick={logout}>
-            <LogOut aria-hidden /> Log out
+          <Button disabled={busy} onClick={() => void navigate('attendance')}>
+            <ScanLine aria-hidden /> Attendance
           </Button>
         </div>
       </header>
-      <main ref={main} className="content" tabIndex={-1}>{children}</main>
+      <div className="scroll-controls-frame">
+        <main ref={main} className="content" tabIndex={0}>{children}</main>
+        <ScrollControls target={main} />
+      </div>
     </div>
   </div>
 }

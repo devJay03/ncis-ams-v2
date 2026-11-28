@@ -8,7 +8,7 @@ RFID Attendance is a single-PC Windows app for recording time in and time out wi
 2. Connect the ACR122U. The app checks the scanner after sign-in and when it restores a remembered session. If the scanner is unavailable, reconnect it or select **Retry Connection**. If Windows does not recognize the reader, check Device Manager and the Windows Smart Card service, or install the appropriate [ACS driver](https://www.acs.com.hk/en/driver/3/acr122u-usb-nfc-reader/).
 3. Test representative student IDs on **Reader** before assigning cards. Remove and tap each ID at least three times and compare the UIDs. Use cards that return a stable UID. The ACR122U supports compatible 13.56 MHz cards. A 125 kHz card cannot be read by this model.
 4. Create a schedule in **Schedules**. In **Attendees**, select **Add Attendee**, tap an RFID card, and enter the attendee’s ID number, name, schedule, and type. Middle initial, suffix, phone number, and email are optional.
-5. Open **Edit** to change an attendee’s details or schedule. Use **Rescan RFID** to capture a card in either form. Remove any card still on the reader before tapping again. **Cancel Rescan** restores the prior UID and form values. Deletion requires confirmation and is blocked for attendees with attendance history or class roster references.
+5. Open **Edit** to change an attendee’s details or schedule. Use **Rescan RFID** to capture a card in either form. Remove any card still on the reader before tapping again. **Cancel Rescan** restores the prior UID and form values. **Delete** is available for archived attendees and permanently removes their profiles and attendance history after confirmation.
 6. Open **Attendance** to scan cards. An attendee’s first tap records time in. Each later tap on the same Manila calendar date records or updates time out. Remove the card between taps. **Go to Dashboard** leaves the live scanner and keeps the saved records. Returning to Attendance restores the current date’s records.
 7. Open **Reports → OJT Report** to issue a weekly PDF. The PDF footer shows its generation time in Manila and its reference code. **Verify Report** uses that code to retrieve a matching local issuance and its original PDF. Compare the original with the copy you received.
 
@@ -16,7 +16,7 @@ RFID Attendance is a single-PC Windows app for recording time in and time out wi
 
 Electron opens `attendance.sqlite3` under `app.getPath('userData')`, normally `%APPDATA%\RFID Attendance` on Windows. SQLite uses WAL journaling and enforces foreign keys. Close the app before copying the database for a manual backup. Store future captured image files under the same persistent user-data directory, for example under `attendance-images\`, and save only path references in SQLite.
 
-Schema version 5 uses SQLite's `PRAGMA user_version`. A fresh database has ten application tables.
+Schema version 7 uses SQLite's `PRAGMA user_version`. A fresh database has ten application tables. Attendees default to Active. **Archive** pauses RFID recording and excludes selected attendees from new reports and attendance totals. **Restore** resumes scanning and report inclusion. The **Records** view retains saved attendance until permanent deletion. Previously issued report snapshots and original PDFs remain available through verification.
 
 | Table | Data and constraints |
 | --- | --- |
@@ -35,13 +35,17 @@ Dates use `YYYY-MM-DD` and daily times use 24-hour `HH:mm:ss`. Attendance uses t
 
 ### Upgrading an existing desktop database
 
-Startup creates a consistent `attendance.sqlite3.pre-v5-<id>.bak` beside any populated database before migration. It applies the schema and data changes in one transaction. Upgrading from version 2 adds attendee profile columns in place and preserves existing attendance, images, and report attribution. The migration derives a middle initial and copies recognizable phone or email values from the legacy contact field. The original middle names, contact values, and numeric type and suffix codes remain in the database. Select an attendee type the next time you save a legacy attendee.
+Startup creates a consistent `attendance.sqlite3.pre-v7-<id>.bak` beside any populated database before migration. It applies the schema and data changes in one transaction. Upgrading from version 2 adds attendee profile columns in place and preserves existing attendance, images, and report attribution. The migration derives a middle initial and copies recognizable phone or email values from the legacy contact field. The original middle names, contact values, and numeric type and suffix codes remain in the database. Select an attendee type the next time you save a legacy attendee.
 
-### SQL backups
+### Database Management
 
-Use **Settings → Database Backup & Restore** to download an SQLite SQL snapshot of the application tables, including archived attendance, password hashes, operational settings, issued reports, and their original PDF files. The filename uses actual Manila time. Treat the file as sensitive. Test scans, remembered sign-in tokens, and opaque legacy settings are excluded.
+**Settings → Database Management → Backup Location** controls where the app stores backups. The default folder is the `backups` subfolder of the app’s persistent data directory. Changing the folder leaves previous backups in place. Backup location and window size are saved in `desktop-preferences.json` alongside the database.
 
-To restore, disable Developer Mode, select an NCIS-AMS version 4 or 5 SQL backup, and confirm replacement. The app validates the backup and saves a recovery SQL file in its data folder before starting the replacement. Issued reports already on the PC remain verifiable. Restore imports additional issuances and rejects conflicting records with the same reference code. Use the credentials from the restored backup if they differ from your current credentials. The download and restore limit is 128 MiB per SQL file.
+**Backups** lists manual and automatic SQLite snapshots in the configured folder. **Create Backup** saves a complete snapshot, including committed WAL data and original issued PDFs. Store backups securely. To restore, disable Developer Mode and use **Settings → Database Management → Restore from File**. Restore and resets require the administrator password and a verified recovery backup in the selected folder. Resets also require typing `RESET`. **Reset Attendance Records** removes attendance, associated image records, and issued reports. **Reset Database** clears operational data and keeps the current administrator account. After restoration, use the credentials from the snapshot if they differ.
+
+**Download SQL Backup** exports a portable SQL snapshot with production attendance and issued PDFs. The SQL format excludes test data, remembered sign-in tokens, and opaque legacy settings. **Restore from File** also accepts compatible NCIS-AMS SQL backups. SQL import retains existing report issuances, merges incoming issuances, and rejects conflicting reference codes. SQL files have a 128 MiB limit.
+
+**Settings → Display Settings** shows the window sizes that fit the current monitor’s usable area, accounting for scaling and window borders. On smaller displays, use **Fit to screen** or **Fullscreen**.
 
 When upgrading older desktop databases, the migration converts legacy students to attendees, cards to inventory and assignments, and class check-ins to Manila daily attendance. It resumes the active class and retains report attribution. The old student editor stores a single display name, which migrates intact into `fname` with an empty `lname`. Structurally compatible source tables with approved names are retained under `ncis_source_*` during the upgrade. Obsolete source tables stay available for review.
 
@@ -51,7 +55,7 @@ If the upgrade finds duplicate local attendance dates, conflicting weekdays, bro
 
 ### Local accounts
 
-Database initialization creates the local administrator `admin` with the initial password `admin` when that username is absent. It preserves existing accounts and passwords. The Electron main process verifies active administrators with salted scrypt before granting access to attendance. Attendance records stay in the database when you sign out. To resume scanning, sign in and open Attendance.
+On a fresh database, initialization creates the local administrator `admin` with the initial password `admin`. It preserves existing accounts and passwords. The Electron main process verifies active administrators with salted scrypt before granting access to attendance. Attendance records stay in the database when you sign out. To resume scanning, sign in and open Attendance.
 
 **Change the initial password before production deployment.** Open the app once to initialize the database, close it, then run the following from a built source checkout with dependencies installed in PowerShell. Run it as the Windows user who will run the app. If the app uses a custom user-data directory, substitute its database path. The password prompt is masked and the password passes to Node through standard input.
 
@@ -113,7 +117,20 @@ Run `npm run dev` for the Electron desktop app with sign-in, SQLite, and RFID. I
 
 `npm run build` creates the static build. `npm run dist` creates the Windows installer, whose window loads the bundled renderer from disk. The legacy `npm run tauri build` command still builds that same Windows installer.
 
-The first `npm run dev` or `npm run dist` downloads and verifies a pinned LibreOffice runtime for OJT PDF export. The download is about 360 MB and is cached in `build/ojt-converter`. To prepare it separately, run `npm run prepare:ojt-converter`. The Windows installer bundles the converter, its license and source notices, and `docs/templates/attendance_report.docx`. Export runs locally in the installed app without an internet connection or a separate Office installation.
+The first `npm run dev` or `npm run dist` downloads and verifies a pinned LibreOffice installer (about 360 MiB) for OJT PDF export. Setup keeps the staged converter in `build/ojt-converter/runtime` and removes the downloaded installer after staging succeeds. To prepare it separately, run `npm run prepare:ojt-converter`. The Windows installer bundles the converter, its license and source notices, and `docs/templates/attendance_report.docx`. Export runs locally in the installed app without an internet connection or a separate Office installation.
+
+### OJT attendance test data
+
+Use an initialized development database at `build/ojt-attendance-test/attendance.sqlite3`. It must already have one active schedule with 08:00 to 17:00 on Monday through Friday and no weekend hours. The seed uses the existing schedule and the OJT holiday calendar. You can pass another initialized database under `build/ojt-attendance-test` as the last argument to either seed command.
+
+```powershell
+npx tsc -p tsconfig.electron.json
+node scripts/seed-ojt-attendance.cjs seed
+npm exec -- electron scripts/verify-ojt-attendance.cjs
+node scripts/seed-ojt-attendance.cjs cleanup
+```
+
+The fixture covers October 5 to November 27, 2026 in Manila time. The seed marks all scans as Developer Mode test records and tracks its attendees, cards, and scans in the same database. Cleanup removes the tracked records and can still remove the fixture attendees and cards after a normal Developer Mode reset clears test scans. Clean up before reseeding after a reset. Official weekly reports exclude simulated scans, so the verifier replays the fictional fixture in an in-memory database to check reports, PDF pagination, and reference-code lookup.
 
 ## Hardware and installation acceptance
 

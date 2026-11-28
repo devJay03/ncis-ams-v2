@@ -1,16 +1,10 @@
 import JSZip from 'jszip'
-import { generationLabel, reportDateLabel, reportDayLabel, type OjtIssuance, type OjtSheet, type OjtWeek } from '../shared/ojt-weekly'
+import { generationLabel, reportDateLabel, reportDayLabel, reportTimes, type OjtIssuance, type OjtSheet, type OjtWeek } from '../shared/ojt-weekly'
 
 const documentPart = 'word/document.xml'
 const footerPart = 'word/footer1.xml'
 const xmlText = (value: string) => value.replace(/[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu, '')
   .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-
-function formatTime(time: string | null) {
-  if (time === null) return ''
-  const hour = Number(time.slice(0, 2))
-  return `${hour % 12 || 12}:${time.slice(3, 5)} ${hour >= 12 ? 'PM' : 'AM'}`
-}
 
 function replaceText(xml: string, token: string, text: string) {
   const marker = `>${token}</w:t>`
@@ -77,7 +71,7 @@ export async function openOjtTemplate(source: Buffer) {
     before = replaceText(before, 'Period: November 23, 2026 to November 27, 2026',
       `Period: ${reportDateLabel(week.from)} to ${reportDateLabel(week.to)}`)
     const attendanceRows = [...sheet.days].sort((left, right) => left.date.localeCompare(right.date)).map(day => {
-      const fields = [reportDayLabel(day.date), reportDateLabel(day.date), formatTime(day.timeIn), formatTime(day.timeOut),
+      const fields = [reportDayLabel(day.date), reportDateLabel(day.date), ...reportTimes(day),
         !day.remarks || day.remarks === 'On Time' || day.remarks === 'Present' ? 'None' : day.remarks]
       let index = 0
       return attendanceRow.replace(/(<w:t(?:\s[^>]*)?>)[^<]*(<\/w:t>)/g, (_original, open: string, close: string) =>

@@ -58,7 +58,7 @@ export function OjtVerificationDialog({ api, onClose }: { api: AttendanceApi; on
     onClose={onClose}>
     <div className="editor-heading">
       <h2 id="report-verification-title">Verify Report</h2>
-      <Button variant="ghost" onClick={() => dialog.current?.close()}>Close</Button>
+      <Button variant="secondary" onClick={() => dialog.current?.close()}>Close</Button>
     </div>
     <p className="subtle">A match confirms an issuance stored in this app. Compare the original PDF with your copy.</p>
     <form className="report-verification-search" onSubmit={event => void search(event)}>
@@ -84,10 +84,10 @@ export function OjtVerificationDialog({ api, onClose }: { api: AttendanceApi; on
       {result.pdfStatus !== 'ready' && <p className="inline-error" role="alert">{result.pdfStatus === 'missing'
         ? 'The original PDF is missing from this issued report.' : 'The stored PDF failed its integrity check.'}</p>}
       <div className="editor-actions report-verification-actions">
-        <Button variant="outline" disabled={Boolean(pending) || result.pdfStatus !== 'ready'} onClick={() => void openOriginal('view')}>
+        <Button disabled={Boolean(pending) || result.pdfStatus !== 'ready'} onClick={() => void openOriginal('view')}>
           <Eye aria-hidden />{pending === 'view' ? 'Opening…' : 'View PDF'}
         </Button>
-        <Button disabled={Boolean(pending) || result.pdfStatus !== 'ready'} onClick={() => void openOriginal('download')}>
+        <Button variant="secondary" disabled={Boolean(pending) || result.pdfStatus !== 'ready'} onClick={() => void openOriginal('download')}>
           <Download aria-hidden />{pending === 'download' ? 'Saving…' : 'Download PDF'}
         </Button>
       </div>

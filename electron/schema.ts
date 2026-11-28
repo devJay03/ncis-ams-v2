@@ -1,8 +1,8 @@
 import { weekdays } from '../shared/schedule'
-import { attendeeTypes } from '../shared/attendee'
+import { attendeeStatuses, attendeeTypes } from '../shared/attendee'
 import { referenceAlphabet } from '../shared/ojt-weekly'
 
-export const schemaVersion = 5
+export const schemaVersion = 7
 export { weekdays }
 
 const timestamp = "TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
@@ -155,7 +155,32 @@ export const issuedReportTriggers = `
   CREATE TRIGGER ncis_issued_reports_no_delete BEFORE DELETE ON ${issuedReportsTable}
   BEGIN SELECT RAISE(ABORT, 'Issued reports are immutable'); END;
 `
-export const schema = schemaV4 + issuedReportSchema
+export const schemaV5 = schemaV4 + issuedReportSchema
+export const attendeeStatusUpgrade = `ALTER TABLE attendees ADD COLUMN status TEXT NOT NULL DEFAULT 'Active'
+  CHECK (status IN (${attendeeStatuses.map(status => `'${status}'`).join(', ')}));`
+export const schemaV6 = schemaV5 + attendeeStatusUpgrade
+const legacyHolidays = schemaV4.match(/  CREATE TABLE holidays \([\s\S]+?\n  \);/)![0]
+const calendarTable = legacyHolidays.replace('name TEXT NOT NULL UNIQUE', 'name TEXT NOT NULL').replace(
+  'CHECK (end_date >= start_date)',
+  `event_type TEXT NOT NULL DEFAULT 'Holiday' CHECK (event_type IN ('Holiday', 'Special Event')),
+    ${time('start_time')},
+    ${time('end_time')},
+    ${flag('is_test', 0)},
+    CHECK (end_date >= start_date),
+    CHECK ((start_time IS NULL AND end_time IS NULL) OR
+      (start_time IS NOT NULL AND end_time IS NOT NULL AND end_time > start_time))`,
+)
+const calendarIndex = 'CREATE INDEX ncis_calendar_dates ON holidays(is_test, start_date, end_date);'
+export const schema = schemaV6.replace(legacyHolidays, calendarTable + '\n  ' + calendarIndex)
+export const calendarUpgrade = `
+  DROP TRIGGER IF EXISTS ncis_touch_holidays;
+  ALTER TABLE holidays RENAME TO ncis_old_holidays;
+  ${calendarTable}
+  INSERT INTO holidays (id, name, start_date, end_date, is_ojts, is_instructors, is_faculties, created_at, updated_at)
+    SELECT id, name, start_date, end_date, is_ojts, is_instructors, is_faculties, created_at, updated_at FROM ncis_old_holidays;
+  DROP TABLE ncis_old_holidays;
+  ${calendarIndex}
+`
 
 export const timestampTrigger = (table: typeof previousTables[number]) => `
   CREATE TRIGGER ncis_touch_${table} AFTER UPDATE ON ${table}

@@ -2,17 +2,20 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { CircleAlert } from 'lucide-react'
 import type { AttendanceApi, ReaderStatus, Snapshot } from '../shared/attendance'
 import { attendanceClock } from '../shared/attendance-time'
-import { DesktopLayout, isAttendeeEditPage, isOjtWeeklyDetailPage, isScheduleEditPage, legacyReportsHash, PageBanner, pageFromLocation, pageHref, pageTitle, readTheme, type Page } from '@/components/desktop-layout'
+import { DesktopLayout, isAttendeeRecordsPage, isCutoffDetailPage, isWeeklyDetailPage, isScheduleEditPage, legacyReportDestination, PageBanner, pageFromLocation, pageHref, pageTitle, readTheme, type Page } from '@/components/desktop-layout'
 import { Button } from '@/components/ui/button'
 import { errorText } from '@/lib/utils'
 import { Dashboard } from './dashboard'
 import { AttendanceLayout, LiveAttendancePage } from './attendance'
-import { AttendeeEditor, AttendeesPage } from './attendees'
+import { AttendeesPage } from './attendees'
+import { AttendeeRecords } from './attendee-records'
 import { ScheduleEditor, SchedulesPage } from './schedules'
 import { ReaderPage } from './reader'
-import { OjtWeeklyDetails, OjtWeeklyReports } from './ojt-weekly'
+import { CutoffReports, WeeklyDetails, WeeklyReports } from './ojt-weekly'
+import { HolidayEvents } from './holiday-events'
 import { Login } from './login'
 import { SettingsPage } from './settings'
+import { BackupsPage } from './backups'
 
 declare global {
   interface Window { attendance?: AttendanceApi }
@@ -31,7 +34,7 @@ export function App() {
   const [serviceError, setServiceError] = useState<string | null>(null)
   const [loginNotice, setLoginNotice] = useState<string | null>(null)
   const [rememberUnavailable, setRememberUnavailable] = useState(false)
-  const legacyReportRequested = useRef(false)
+  const legacyReportRequested = useRef<Page | undefined>(undefined)
   const signedOut = useCallback(() => {
     setRememberUnavailable(false)
     setAuthenticated(false)
@@ -60,7 +63,8 @@ export function App() {
   useLayoutEffect(() => {
     if (authenticated !== false) return
     const showLogin = () => {
-      if (window.location.hash === legacyReportsHash) legacyReportRequested.current = true
+      const legacy = legacyReportDestination(window.location.hash)
+      if (legacy) legacyReportRequested.current = legacy
       if (window.location.hash !== '#/login') window.history.replaceState(null, '', '#/login')
     }
     showLogin()
@@ -96,8 +100,8 @@ export function App() {
   if (!api || !authenticated) return <Login api={serviceError ? undefined : api} checking={Boolean(api) && authenticated === null}
     serviceError={api ? serviceError : bridgeError} notice={loginNotice}
     signedIn={unavailable => {
-      window.history.replaceState(null, '', pageHref(legacyReportRequested.current ? 'reports/ojt-weekly' : 'dashboard'))
-      legacyReportRequested.current = false
+      window.history.replaceState(null, '', pageHref(legacyReportRequested.current ?? 'dashboard'))
+      legacyReportRequested.current = undefined
       setServiceError(null)
       setLoginNotice(null)
       setRememberUnavailable(unavailable)
@@ -131,6 +135,8 @@ function AttendanceWorkspace({ api, rememberUnavailable, signedOut, onRestoreSig
   const pending = useRef(false)
   const refreshVersion = useRef(0)
   const clockOffset = state?.clock.offsetMs ?? null
+  const attendanceDate = state?.attendanceDate
+  const hasEventsToday = Boolean(state?.dashboard.todayEvents)
 
   useEffect(() => {
     let active = true
@@ -187,17 +193,22 @@ function AttendanceWorkspace({ api, rememberUnavailable, signedOut, onRestoreSig
   }, [api, refresh])
 
   useEffect(() => {
-    const load = () => void refresh().catch(error => setNotice({ text: errorText(error), error: true }))
-    const currentDate = () => attendanceClock(new Date(Date.now() + (clockOffset ?? 0))).date
-    let date = currentDate()
-    const timer = window.setInterval(() => {
-      const today = currentDate()
-      if (today === date) return
-      date = today
-      load()
-    }, 1000)
+    if (!attendanceDate) return
+    let date = attendanceDate
+    const now = () => attendanceClock(new Date(Date.now() + (clockOffset ?? 0)))
+    let minute = now().time.slice(0, 5)
+    const checkDate = () => {
+      const today = now()
+      const currentMinute = today.time.slice(0, 5)
+      if (today.date === date && (!hasEventsToday || currentMinute === minute)) return
+      date = today.date
+      minute = currentMinute
+      void refresh().catch(error => setNotice({ text: errorText(error), error: true }))
+    }
+    checkDate()
+    const timer = window.setInterval(checkDate, 1000)
     return () => window.clearInterval(timer)
-  }, [clockOffset, refresh])
+  }, [attendanceDate, clockOffset, hasEventsToday, refresh])
 
   const run: Action = useCallback(async (operation, success, options) => {
     if (pending.current) return false
@@ -241,9 +252,9 @@ function AttendanceWorkspace({ api, rememberUnavailable, signedOut, onRestoreSig
     const syncLocation = async () => {
       const next = pageFromLocation()
       if (!await changePage(next)) window.history.replaceState(null, '', pageHref(page))
-      else if (window.location.hash === legacyReportsHash) window.history.replaceState(null, '', pageHref(next))
+      else if (legacyReportDestination(window.location.hash)) window.history.replaceState(null, '', pageHref(next))
     }
-    if (window.location.hash === legacyReportsHash) void syncLocation()
+    if (legacyReportDestination(window.location.hash)) void syncLocation()
     window.addEventListener('hashchange', syncLocation)
     return () => window.removeEventListener('hashchange', syncLocation)
   }, [changePage, page])
@@ -271,7 +282,9 @@ function AttendanceWorkspace({ api, rememberUnavailable, signedOut, onRestoreSig
   const availability = loadFailed ? 'error' : state ? 'ready' : 'loading'
   const props = state ? { state: { ...state, reader }, api, run, busy } : null
   const schedule = isScheduleEditPage(page) ? state?.schedules.find(row => row.id === Number(page.split('/')[1])) : undefined
-  const attendee = isAttendeeEditPage(page) ? state?.attendees.find(row => row.id === Number(page.split('/')[1])) : undefined
+  const attendee = isAttendeeRecordsPage(page)
+    ? state?.attendees.find(row => row.id === Number(page.split('/')[1])) : undefined
+  const attendeeSchedule = state?.schedules.find(row => row.id === attendee?.scheduleId)
   const noticeElement = notice && <div className={notice.error ? 'notice notice-error' : 'notice'} role={notice.error ? 'alert' : 'status'}>
       {notice.error && <CircleAlert size={17} aria-hidden />}
       <span>{notice.text}</span>
@@ -292,19 +305,19 @@ function AttendanceWorkspace({ api, rememberUnavailable, signedOut, onRestoreSig
 
   return <DesktopLayout page={page} navigate={navigate} hasReader busy={busy} clockOffset={clockOffset} logout={() => void logout()}>
     {noticeElement}
-    {page === 'dashboard' ? <Dashboard state={loadFailed ? null : props?.state ?? null} availability={availability} />
+    {page === 'dashboard' ? <Dashboard attendance={loadFailed ? undefined : state?.dashboard} reader={reader} availability={availability} />
       : !props ? <PageBanner title={pageTitle(page)}
         subtitle={availability === 'loading' ? 'Loading workspace…' : 'Workspace data could not be loaded.'}
         action={loadFailed && <Button variant="outline" onClick={retryLoad}>Retry</Button>} />
       : <>
-        {page === 'attendees' && <AttendeesPage {...props} navigate={navigate} />}
-        {(page === 'attendees/new' || isAttendeeEditPage(page)) && (
-          page === 'attendees/new' || attendee
-            ? <AttendeeEditor key={page} {...props} attendee={attendee} retrying={retrying}
-              retry={() => void retryReader()} navigate={navigate} />
-            : <PageBanner title="Attendee unavailable" subtitle="This attendee could not be found."
-              action={<Button variant="outline" onClick={() => void navigate('attendees')}>Back to Attendees</Button>} />
-        )}
+        {page === 'attendees' && <AttendeesPage {...props} {...readerControls} navigate={navigate}
+          notifySaved={text => setNotice({ text, error: false })} />}
+        {isAttendeeRecordsPage(page) && (attendee
+          ? <AttendeeRecords key={`${page}/${props.state.clock.offsetMs !== null}`} api={api} attendee={attendee}
+            schedule={attendeeSchedule?.title ?? (attendee.scheduleId === null ? 'Unassigned' : 'Unavailable')}
+            goBack={() => void navigate('attendees')} />
+          : <PageBanner title="Attendee unavailable" subtitle="This attendee could not be found."
+            action={<Button variant="secondary" onClick={() => void navigate('attendees')}>Back to Attendees</Button>} />)}
         {page === 'schedules' && <SchedulesPage {...props} navigate={navigate} />}
         {(page === 'schedules/new' || isScheduleEditPage(page)) && (
           page === 'schedules/new' || schedule
@@ -313,10 +326,12 @@ function AttendanceWorkspace({ api, rememberUnavailable, signedOut, onRestoreSig
             : <PageBanner title="Schedule unavailable" subtitle="This schedule could not be found."
               action={<Button variant="outline" onClick={() => void navigate('schedules')}>Back to Schedules</Button>} />
         )}
-        {page === 'reports/ojt-weekly' && <OjtWeeklyReports {...props} navigate={navigate} />}
-        {isOjtWeeklyDetailPage(page) && <OjtWeeklyDetails key={page} {...props} from={page.split('/')[2]} navigate={navigate} />}
-        {page === 'reports/faculty' && <PageBanner title="Faculty Report" subtitle="Faculty attendance reporting is not available yet." />}
-        {page === 'reports/staff' && <PageBanner title="Staff Report" subtitle="Staff attendance reporting is not available yet." />}
+        {page === 'holiday-events' && <HolidayEvents {...props} />}
+        {page === 'reports/ojt-weekly' && <WeeklyReports key={page} {...props} navigate={navigate} />}
+        {page === 'reports/faculty-staff' && <CutoffReports key={page} {...props} navigate={navigate} />}
+        {(isWeeklyDetailPage(page) || isCutoffDetailPage(page)) && <WeeklyDetails key={page} {...props} cutoff={isCutoffDetailPage(page)}
+          from={page.split('/')[2]} navigate={navigate} />}
+        {page === 'backups' && <BackupsPage {...props} />}
         {page === 'settings' && <SettingsPage {...props} onRestoreSignOut={onRestoreSignOut} />}
         {page === 'reader' && <ReaderPage {...props} />}
       </>}

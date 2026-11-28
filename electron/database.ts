@@ -1,20 +1,24 @@
 import Database from 'better-sqlite3'
 import { createHash } from 'node:crypto'
-import { attendanceClock } from '../shared/attendance-time'
-import type { OjtReportSnapshot, OjtWeeklyReport } from '../shared/ojt-weekly'
+import { attendanceClock, mondayOf, shiftDate } from '../shared/attendance-time'
+import { eventError, type CalendarEvent, type CalendarEventInput } from '../shared/calendar-event'
+import { cutoffAttendeeTypes, cutoffPeriods, type CutoffAttendeeType, type CutoffFilter } from '../shared/cutoff-report'
+import type { OjtReportSnapshot, OjtWeek, OjtWeeklyReport } from '../shared/ojt-weekly'
 import { duplicateAttendeeCard, duplicateAttendeeNumber, invalidAttendeeSchedule, missingAttendeeCard, validCardUid,
-  validateAttendeeFields, type AttendeeInput, type AttendeeRow, type AttendeeSaveResult, type AttendeeType } from '../shared/attendee'
-import type { ClassGroup, DailyAttendance, RecordRow, Report, ReportFilters, ScanResult, Student } from '../shared/attendance'
+  validateAttendeeFields, type AttendeeInput, type AttendeeRow, type AttendeeSaveResult, type AttendeeStatus, type AttendeeType } from '../shared/attendee'
+import type { AttendeeAttendanceFilters, AttendeeAttendanceRecord, ClassGroup, DailyAttendance, DashboardAttendance, RecordRow, Report, ReportFilters, ScanResult, Student } from '../shared/attendance'
 import { passwordChangeError, type ArchivedAttendance, type ArchivePage, type ArchivePreview, type ArchiveQuery,
   type DateRange, type PasswordChange } from '../shared/settings'
 import { dailyRangeError, dayLabel, scheduleDays, scheduleTimeFields, type ScheduleInput, type ScheduleRow, type ScheduleTimes } from '../shared/schedule'
 import { initializeDatabase, normalizeRfid } from './migration'
 import { dailyTime, expectedTimes, timeInRemark, timeOutRemark } from './schedule'
-import { buildOjtReport, ojtWeek, ojtWeeks, type OjtRosterEntry, type OjtScan } from './ojt-weekly'
+import { adjustedRemarks, attendanceExcuse, excusedRemark, missingAttendance, scanMilliseconds } from './attendance-excuse'
+import { buildCutoffReport, buildOjtReport, ojtWeek, ojtWeeks, type OjtRosterEntry, type OjtScan } from './ojt-weekly'
 import { IssuedOjtReports } from './issued-ojt-reports'
 import { hashLocalPassword, matchesLocalPassword } from './password'
-import { exportSqlBackup, restoreSqlBackup } from './sql-backup'
-import { attendanceContextPrefix, readSessionState, saveDailyAttendanceContext, saveSessionState,
+import { clearIssuedReports, exportSqlBackup, IssuanceConflict, replaceBackupData, restoreSqlBackup, validateDatabase } from './sql-backup'
+import { approvedTables } from './schema'
+import { attendanceContextPrefix, readSessionState, saveDailyAttendanceContext, saveSessionState, sessionStateKey,
   type DailyAttendanceContext } from './session-state'
 
 const attendeeName = "trim(a.fname || ' ' || coalesce(a.middle_initial || '. ', '') || a.lname || coalesce(' ' || a.name_suffix, ''))"
@@ -28,7 +32,8 @@ const attendanceSource = `
 `
 const visibleAttendance = 't.is_archived = 0 AND t.deleted_at IS NULL'
 const archivedAttendance = 't.is_archived = 1 AND t.deleted_at IS NULL'
-const officialOjtAttendance = "t.is_test = 0 AND t.deleted_at IS NULL AND coalesce(json_extract(c.value, '$.attendeeType'), a.attendee_type) = 'OJT'"
+const officialAttendanceByType = `t.is_test = 0 AND t.deleted_at IS NULL AND a.status = 'Active'
+  AND coalesce(json_extract(c.value, '$.attendeeType'), a.attendee_type) IN (SELECT value FROM json_each(@types))`
 const dateRangeFilter = "(@from = '' OR t.date_logged >= @from) AND (@to = '' OR t.date_logged <= @to)"
 const attendanceRows = `
   SELECT t.id, ${sessionId} AS sessionId, coalesce(json_extract(c.value, '$.subject'), '') AS subject,
@@ -39,6 +44,10 @@ const attendanceRows = `
   ${attendanceSource}
 `
 const attendanceOrder = "ORDER BY t.date_logged DESC, coalesce(t.time_in, t.time_out) DESC, t.id DESC"
+const attendanceRemarks = `
+  coalesce(json_extract(c.value, '$.timeInRemark'), CASE WHEN t.time_in IS NOT NULL AND t.is_late = 1 THEN 'Late' END) AS timeInRemark,
+  coalesce(json_extract(c.value, '$.timeOutRemark'), CASE WHEN t.time_out IS NOT NULL AND t.is_undertime = 1 THEN 'Undertime' END) AS timeOutRemark
+`
 const dailyAttendanceFields = `
   t.id, t.time_in AS timeIn, t.time_out AS timeOut,
   coalesce(json_extract(c.value, '$.number'), a.school_id) AS number,
@@ -47,11 +56,17 @@ const dailyAttendanceFields = `
   json_extract(c.value, '$.scheduleTitle') AS scheduleTitle,
   json_extract(c.value, '$.scheduledIn') AS scheduledIn,
   json_extract(c.value, '$.scheduledOut') AS scheduledOut,
-  coalesce(json_extract(c.value, '$.timeInRemark'), CASE WHEN t.time_in IS NOT NULL AND t.is_late = 1 THEN 'Late' END) AS timeInRemark,
-  coalesce(json_extract(c.value, '$.timeOutRemark'), CASE WHEN t.time_out IS NOT NULL AND t.is_undertime = 1 THEN 'Undertime' END) AS timeOutRemark
+  ${attendanceRemarks}
 `
 const archiveFields = `${dailyAttendanceFields}, t.date_logged AS dateLogged, t.is_test AS isTest`
 const archivePageSize = 15
+const eventFields = `id, name, event_type AS type, start_date AS startDate, end_date AS endDate,
+  start_time AS startTime, end_time AS endTime, is_test AS isTest`
+const scanContextFields = `json_extract(c.value, '$.tappedAt') AS tappedAt,
+  json_extract(c.value, '$.lastScanAt') AS lastScanAt`
+type Roster = Pick<DailyAttendance, 'name' | 'number' | 'attendeeType'> &
+  { attendeeId: number; schedule: ScheduleRow | undefined; startDate: string; endDate: string | null }
+type ScanDay = DailyAttendance & { attendeeId: number; date: string; tappedAt: string | null; lastScanAt: string | null; hidden: number }
 type ArchiveRow = Omit<ArchivedAttendance, 'isTest'> & { isTest: 0 | 1 }
 const asArchivedAttendance = (row: ArchiveRow): ArchivedAttendance => ({ ...row, isTest: Boolean(row.isTest) })
 
@@ -65,8 +80,8 @@ export class AttendanceDatabase {
   private readonly db: Database.Database
   readonly issuedOjtReports: IssuedOjtReports
 
-  constructor(filename: string) {
-    this.db = new Database(filename)
+  constructor(source: string | Database.Database) {
+    this.db = typeof source === 'string' ? new Database(source) : source
     this.issuedOjtReports = new IssuedOjtReports(this.db)
     try {
       initializeDatabase(this.db)
@@ -81,8 +96,47 @@ export class AttendanceDatabase {
     this.db.close()
   }
 
-  clearTestAttendance() {
-    return this.db.transaction(() => this.db.prepare('DELETE FROM attendances WHERE is_test = 1').run().changes).immediate()
+  clearTestAttendance(backup?: () => void) {
+    const clear = () => {
+      this.db.prepare('DELETE FROM holidays WHERE is_test = 1').run()
+      return this.db.prepare('DELETE FROM attendances WHERE is_test = 1').run().changes
+    }
+    return backup ? this.afterBackup(backup, clear) : this.db.transaction(clear).immediate()
+  }
+
+  calendarEvents(test = false, from = '0000-01-01', to = '9999-12-31'): CalendarEvent[] {
+    const rows = this.db.prepare(`
+      SELECT ${eventFields} FROM holidays
+      WHERE is_test <= ? AND start_date <= ? AND end_date >= ?
+      ORDER BY start_date DESC, end_date DESC, name COLLATE NOCASE, id
+    `).all(Number(test), to || '9999-12-31', from || '0000-01-01') as CalendarEvent[]
+    return rows.map(row => ({ ...row, isTest: Boolean(row.isTest) }))
+  }
+
+  saveCalendarEvent(input: CalendarEventInput, test = false) {
+    const error = eventError(input)
+    if (error) throw new Error(error)
+    const event = { ...input, name: input.name.trim(), test: Number(test) }
+    this.db.transaction(() => {
+      const duplicate = this.calendarEvents(test, event.startDate, event.endDate).some(row =>
+        row.id !== event.id && row.type === event.type && row.startDate === event.startDate && row.endDate === event.endDate &&
+        row.startTime === event.startTime && row.endTime === event.endTime &&
+        row.name.trim().normalize('NFC').toLowerCase() === event.name.normalize('NFC').toLowerCase())
+      if (duplicate) throw new Error('An identical holiday or event already exists.')
+      if (event.id === undefined) {
+        this.db.prepare(`INSERT INTO holidays (name, event_type, start_date, end_date, start_time, end_time, is_test)
+          VALUES (@name, @type, @startDate, @endDate, @startTime, @endTime, @test)`).run(event)
+      } else if (!this.db.prepare(`UPDATE holidays SET name = @name, event_type = @type, start_date = @startDate,
+        end_date = @endDate, start_time = @startTime, end_time = @endTime WHERE id = @id AND is_test = @test`).run(event).changes) {
+        throw new Error('This event is unavailable for editing.')
+      }
+    }).immediate()
+  }
+
+  deleteCalendarEvent(id: number, test = false) {
+    if (!this.db.prepare('DELETE FROM holidays WHERE id = ? AND is_test = ?').run(id, Number(test)).changes) {
+      throw new Error('This event is unavailable for deletion.')
+    }
   }
 
   exportSqlBackup() {
@@ -93,9 +147,88 @@ export class AttendanceDatabase {
     restoreSqlBackup(this.db, stage, recoveryFile)
   }
 
+  managementCounts() {
+    return this.db.prepare(`
+      SELECT (SELECT count(*) FROM attendees WHERE deleted_at IS NULL) AS attendees,
+        (SELECT count(*) FROM attendances) AS attendance
+    `).get() as { attendees: number; attendance: number }
+  }
+
+  backupTo(filename: string) {
+    this.db.prepare('VACUUM INTO ?').run(filename)
+  }
+
+  private afterBackup<T>(backup: () => void, mutate: () => T, removeLegacy = false): T {
+    const version = this.db.pragma('data_version', { simple: true })
+    backup()
+    // The legacy migration retains source tables with their original constraints.
+    // During a full reset they are dropped together and the result is checked.
+    if (removeLegacy) this.db.pragma('foreign_keys = OFF')
+    try {
+      return this.db.transaction(() => {
+        if (this.db.pragma('data_version', { simple: true }) !== version) {
+          throw new Error('The database changed during backup. Close other database connections and try again.')
+        }
+        const result = mutate()
+        validateDatabase(this.db)
+        return result
+      }).immediate()
+    } finally {
+      if (removeLegacy) this.db.pragma('foreign_keys = ON')
+    }
+  }
+
+  resetAttendance(backup: () => void) {
+    this.afterBackup(backup, () => {
+      clearIssuedReports(this.db)
+      this.db.exec('DELETE FROM images; DELETE FROM attendances;')
+      const remove = this.db.prepare('DELETE FROM settings WHERE key GLOB ?')
+      remove.run(attendanceContextPrefix + '*')
+      if (this.db.prepare('SELECT 1 FROM settings WHERE key = ?').get(sessionStateKey)) {
+        saveSessionState(this.db, { classes: readSessionState(this.db).classes })
+      }
+      const hasTable = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")
+      for (const table of ['attendance_breaks', 'ncis_source_images', 'ncis_source_issued_reports',
+        'ncis_source_attendances', 'attendance']) {
+        if (hasTable.get(table)) this.db.exec(`DELETE FROM ${table}`)
+      }
+    })
+  }
+
+  resetDatabase(userId: number, backup: () => void) {
+    this.afterBackup(backup, () => {
+      const legacy = this.db.prepare(`
+        SELECT type, name FROM sqlite_schema WHERE type IN ('view', 'table') AND name NOT GLOB 'sqlite_*'
+        ORDER BY type DESC
+      `).all() as { type: 'view' | 'table'; name: string }[]
+      for (const { type, name } of legacy) {
+        if (!approvedTables.some(table => table === name)) this.db.exec(`DROP ${type} IF EXISTS "${name.replaceAll('"', '""')}"`)
+      }
+      clearIssuedReports(this.db)
+      for (const table of [...approvedTables].reverse()) {
+        if (table !== 'users' && table !== 'issued_reports') this.db.exec(`DELETE FROM ${table}`)
+      }
+      this.db.prepare('DELETE FROM users WHERE id <> ?').run(userId)
+    }, true)
+  }
+
+  applyBackup(stage: Database.Database, backup: () => string, complete: boolean) {
+    let recovery: string | undefined
+    try {
+      this.afterBackup(() => { recovery = backup() }, () => {
+        replaceBackupData(this.db, stage, complete)
+        this.writeRememberedSession(null)
+      })
+    } catch (error) {
+      if (!recovery) throw error
+      const detail = error instanceof IssuanceConflict ? error.message + ' ' : ''
+      throw new Error(`Restore failed and rolled back. ${detail}Recovery backup saved as ${recovery}.`, { cause: error })
+    }
+  }
+
   private seedDefaultAdmin() {
     const username = 'admin'
-    if (this.db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) return
+    if (this.db.prepare("SELECT 1 FROM users WHERE username = ? OR (role = 'admin' AND is_active = 1)").get(username)) return
     this.db.prepare(`
       INSERT INTO users (name, username, password, role)
       VALUES (?, ?, ?, 'admin') ON CONFLICT (username) DO NOTHING
@@ -114,6 +247,12 @@ export class AttendanceDatabase {
     const hash = this.db.prepare("SELECT password FROM users WHERE id = ? AND role = 'admin' AND is_active = 1")
       .pluck().get(userId) as string | undefined
     return hash === undefined ? null : createHash('sha256').update(hash).digest('hex')
+  }
+
+  confirmAdminPassword(userId: number, password: string) {
+    const hash = this.db.prepare("SELECT password FROM users WHERE id = ? AND role = 'admin' AND is_active = 1")
+      .pluck().get(userId) as string | undefined
+    if (!matchesLocalPassword(password, hash)) throw new Error('The administrator password is incorrect.')
   }
 
   changeAdminPassword(userId: number, input: PasswordChange) {
@@ -143,12 +282,12 @@ export class AttendanceDatabase {
     }
   }
 
-  snapshot(now = new Date(), test = false) {
+  snapshot(now = new Date(), test = false, calendarTest = test) {
     const attendees = this.db.prepare(`
       SELECT a.id, a.school_id AS number, a.fname AS firstName, coalesce(a.middle_initial, '') AS middleInitial,
         a.lname AS lastName, coalesce(a.name_suffix, '') AS suffix, a.attendee_type AS attendeeType,
         coalesce(a.phone_number, '') AS phoneNumber, coalesce(a.email_address, '') AS email,
-        ${attendeeName} AS name, a.rfid AS uid, a.schedule_id AS scheduleId
+        ${attendeeName} AS name, a.rfid AS uid, a.schedule_id AS scheduleId, a.status
       FROM attendees a WHERE a.deleted_at IS NULL ORDER BY name COLLATE NOCASE, number
     `).all() as AttendeeRow[]
     const students: Student[] = attendees.map(({ id, number, name, uid }) => ({ id, number, name, uid }))
@@ -159,13 +298,135 @@ export class AttendanceDatabase {
       WHERE deleted_at IS NULL ORDER BY title COLLATE NOCASE, id
     `).all() as ScheduleRow[]
     const { date: attendanceDate } = attendanceClock(now)
-    const dailyAttendance = this.db.prepare(`SELECT ${dailyAttendanceFields}
-      ${attendanceSource} WHERE ${visibleAttendance} AND t.date_logged = ? AND t.is_test = ?
-      ORDER BY coalesce(t.time_out, t.time_in) DESC,
+    const calendarEvents = this.calendarEvents(calendarTest)
+    const events = calendarEvents.filter(event => (test || !event.isTest) &&
+      event.startDate <= attendanceDate && attendanceDate <= event.endDate)
+    const clock = attendanceClock(now)
+    const scans = this.dailyScans(attendanceDate, attendanceDate, test)
+    const roster = events.length ? this.attendanceRoster() : []
+    const dailyAttendance = this.attendanceDay(scans, roster, events, attendanceDate, clock)
+    const dashboard = this.dashboardAttendance(attendanceDate, test)
+    if (events.length) {
+      const scansByAttendee = new Map(scans.map(scan => [scan.attendeeId, scan]))
+      const rowsById = new Map(dailyAttendance.map(row => [row.id, row]))
+      let fullyExcused = 0
+      let required = 0
+      let absent = 0
+      for (const entry of roster) {
+        const scan = scansByAttendee.get(entry.attendeeId)
+        if (scan?.hidden) continue
+        const expected = expectedTimes(entry.schedule, attendanceDate)
+        if (!this.onRoster(entry, attendanceDate) || (!expected.scheduled && !scan?.scheduledIn)) continue
+        const row = rowsById.get(scan?.id ?? -entry.attendeeId)
+        if (row?.excuse?.requiredSeconds === 0) fullyExcused++
+        else required++
+        if (row?.remark === 'Absent' || (!scan && !row && expected.scheduled && clock.time >= expected.timeOut)) absent++
+      }
+      dashboard.todayEvents = { fullyExcused, required, absent }
+    }
+    return { students, attendees, classes, schedules, calendarEvents, attendanceDate, dailyAttendance, dashboard }
+  }
+
+  private dashboardAttendance(date: string, test: boolean): DashboardAttendance {
+    const from = mondayOf(date)
+    const sunday = shiftDate(from, 6)
+    // SQLite stores four-digit years. Cap the query if the final week of 9999 spans the limit.
+    const to = sunday.startsWith('+') ? '9999-12-31' : sunday
+    const rows = this.db.prepare(`
+      SELECT t.date_logged AS date, count(DISTINCT t.attendee_id) AS count
+      FROM attendances t JOIN attendees a ON a.id = t.attendee_id
+      WHERE ${visibleAttendance} AND a.status = 'Active' AND t.is_test = ? AND t.time_in IS NOT NULL
+        AND t.date_logged BETWEEN ? AND ?
+      GROUP BY t.date_logged
+    `).all(Number(test), from, to) as DashboardAttendance['week']
+    const counts = new Map(rows.map(row => [row.date, row.count]))
+    const week = Array.from({ length: 6 }, (_, index) => {
+      const day = shiftDate(from, index)
+      return { date: day, count: counts.get(day) ?? 0 }
+    })
+    const activeAttendees = this.db.prepare(`SELECT count(*) FROM attendees
+      WHERE is_active = 1 AND status = 'Active' AND deleted_at IS NULL`).pluck().get() as number
+    return { activeAttendees, today: counts.get(date) ?? 0, week }
+  }
+
+  private dailyScans(from: string, to: string, test: boolean, attendeeId: number | null = null) {
+    return this.db.prepare(`
+      SELECT ${dailyAttendanceFields}, ${scanContextFields}, t.attendee_id AS attendeeId, t.date_logged AS date,
+        NOT (${visibleAttendance}) AS hidden
+      ${attendanceSource} WHERE t.is_test = @test AND ${dateRangeFilter}
+        AND ((@attendeeId IS NULL AND a.status = 'Active') OR (a.deleted_at IS NULL AND t.attendee_id = @attendeeId))
+      ORDER BY t.date_logged DESC, coalesce(t.time_out, t.time_in) DESC,
         coalesce(json_extract(c.value, '$.lastScanAt'), json_extract(c.value, '$.tappedAt')) DESC, t.id DESC
-    `).all(attendanceDate, Number(test)) as DailyAttendance[]
-    const latest = dailyAttendance.find(row => row.timeIn || row.timeOut)
-    return { students, attendees, classes, schedules, attendanceDate, dailyAttendance, latestAttendanceId: latest?.id ?? null }
+    `).all({ from, to, test: Number(test), attendeeId }) as ScanDay[]
+  }
+
+  private attendanceRoster(id: number | null = null): Roster[] {
+    const roster = this.db.prepare(`
+      SELECT a.id AS attendeeId, a.school_id AS number, ${attendeeName} AS name, a.attendee_type AS attendeeType,
+        a.schedule_id AS scheduleId, date(a.created_at, '+8 hours') AS startDate,
+        date(a.deleted_at, '+8 hours') AS endDate
+      FROM attendees a WHERE a.is_active = 1 AND a.status = 'Active'
+        AND (? IS NULL OR (a.id = ? AND a.deleted_at IS NULL))
+    `).all(id, id) as (Omit<Roster, 'schedule'> & { scheduleId: number | null })[]
+    const schedules = new Map((this.db.prepare('SELECT * FROM schedules WHERE deleted_at IS NULL').all() as ScheduleRow[])
+      .map(schedule => [schedule.id, schedule]))
+    return roster.map(({ scheduleId, ...entry }) => ({ ...entry, schedule: schedules.get(scheduleId ?? -1) }))
+  }
+
+  private onRoster(entry: Roster, date: string) {
+    return date >= entry.startDate && (!entry.endDate || date <= entry.endDate)
+  }
+
+  private attendanceDay(scans: ScanDay[], roster: Roster[], events: CalendarEvent[], date: string,
+    clock: ReturnType<typeof attendanceClock>): DailyAttendance[] {
+    // Derive event effects at read time so an edit or deletion restores the original scan classification.
+    const schedules = new Map(roster.map(entry => [entry.attendeeId, entry.schedule]))
+    const visible = scans.flatMap(({ attendeeId, date: _date, tappedAt, lastScanAt, hidden, ...row }) => {
+      if (hidden) return []
+      if (!events.length) return [row]
+      const expected = expectedTimes(schedules.get(attendeeId), date)
+      const adjustment = attendanceExcuse(events, date, row.scheduledIn ?? (expected.scheduled ? expected.timeIn : null),
+        row.scheduledOut ?? (expected.scheduled ? expected.timeOut : null))
+      if (!adjustment) return [row]
+      return [{ ...row, excuse: adjustment.excuse, ...adjustedRemarks(adjustment, row.timeIn, row.timeOut,
+        scanMilliseconds(row.timeIn, tappedAt), scanMilliseconds(row.timeOut, lastScanAt)),
+      remark: !row.timeIn && !row.timeOut ? missingAttendance(adjustment, date, clock) :
+        adjustment.excuse.requiredSeconds === 0 ? excusedRemark(adjustment) : undefined }]
+    })
+    const recorded = new Set(scans.map(row => row.attendeeId))
+    for (const entry of roster) {
+      if (recorded.has(entry.attendeeId) || !this.onRoster(entry, date)) continue
+      const expected = expectedTimes(entry.schedule, date)
+      if (!expected.scheduled) continue
+      const adjustment = attendanceExcuse(events, date, expected.timeIn, expected.timeOut)
+      if (!adjustment) continue
+      visible.push({ id: -entry.attendeeId, name: entry.name, number: entry.number, attendeeType: entry.attendeeType,
+        scheduleTitle: entry.schedule?.title ?? null, scheduledIn: expected.timeIn, scheduledOut: expected.timeOut,
+        timeIn: null, timeOut: null, timeInRemark: null, timeOutRemark: null, excuse: adjustment.excuse,
+        remark: missingAttendance(adjustment, date, clock) })
+    }
+    return visible
+  }
+
+  attendeeAttendance(filters: AttendeeAttendanceFilters, test: boolean, now = new Date()): AttendeeAttendanceRecord[] {
+    const { from, to, attendeeId } = filters
+    const clock = attendanceClock(now)
+    const events = this.calendarEvents(test, from, to)
+    const scans = this.dailyScans(from, to, test, attendeeId)
+    const byDate = new Map(scans.map(scan => [scan.date, [scan]]))
+    const roster = events.length ? this.attendanceRoster(attendeeId) : []
+    if (roster.length) for (const event of events) {
+      const start = [event.startDate, from, roster[0].startDate].sort().at(-1)!
+      const end = [event.endDate, to || clock.date, clock.date].sort()[0]
+      for (let day = start; day <= end; day = shiftDate(day, 1)) {
+        if (!byDate.has(day)) byDate.set(day, [])
+        if (day === end) break
+      }
+    }
+    return [...byDate.keys()].sort().reverse().flatMap(date => this.attendanceDay(byDate.get(date)!, roster, events, date, clock)
+      .map(({ id, timeIn, timeOut, timeInRemark, timeOutRemark, excuse, remark }) => ({
+        id, dateLogged: date, timeIn, timeOut, timeInRemark, timeOutRemark, ...(excuse ? { excuse, remark } : {}),
+      })))
   }
 
   saveSchedule({ id, title, times }: ScheduleInput) {
@@ -275,18 +536,28 @@ export class AttendanceDatabase {
     }
   }
 
-  deleteAttendee(id: number) {
+  setAttendeeStatus(ids: number[], status: AttendeeStatus) {
+    return this.db.prepare(`
+      UPDATE attendees SET status = ?, is_active = CASE WHEN ? = 'Active' THEN 1 ELSE is_active END
+      WHERE id IN (SELECT value FROM json_each(?)) AND status <> ? AND deleted_at IS NULL
+    `).run(status, status, JSON.stringify(ids), status).changes
+  }
+
+  deleteAttendees(ids: number[]) {
+    const selected = new Set(ids)
     this.db.transaction(() => {
-      if (this.db.prepare('SELECT 1 FROM attendances WHERE attendee_id = ? LIMIT 1').get(id)) {
-        throw new Error('This attendee has attendance history and cannot be deleted.')
+      // Foreign keys remove attendance and image rows, and the attendance delete trigger removes scan metadata.
+      const { changes } = this.db.prepare(`
+        DELETE FROM attendees
+        WHERE id IN (SELECT value FROM json_each(?)) AND status = 'Archived' AND deleted_at IS NULL
+      `).run(JSON.stringify(ids))
+      if (!changes || changes !== selected.size) {
+        throw new Error('Only archived attendees can be permanently deleted. Check your selection and try again.')
       }
-      const { classes } = readSessionState(this.db)
-      if (classes.some(group => group.studentIds.includes(id))) {
-        throw new Error('This attendee is on a class roster and cannot be deleted.')
-      }
-      if (!this.db.prepare('DELETE FROM attendees WHERE id = ? AND deleted_at IS NULL').run(id).changes) {
-        throw new Error('Attendee was not found.')
-      }
+      const state = readSessionState(this.db)
+      for (const group of state.classes) group.studentIds = group.studentIds.filter(id => !selected.has(id))
+      if (state.active) state.active.roster = state.active.roster.filter(({ id }) => !selected.has(id))
+      saveSessionState(this.db, state)
     }).immediate()
   }
 
@@ -357,15 +628,19 @@ export class AttendanceDatabase {
     if ([timeIn, timeOut].some(time => time !== null && !dailyTime.test(time))) throw new Error('Invalid attendance time.')
     return this.db.transaction(() => {
       const attendee = this.db.prepare(`
-        SELECT s.*, a.school_id AS number, ${historicalAttendeeName} AS name, a.attendee_type AS attendeeType
+        SELECT s.*, a.school_id AS number, ${historicalAttendeeName} AS name, a.attendee_type AS attendeeType, a.status
         FROM attendees a LEFT JOIN schedules s ON s.id = a.schedule_id AND s.deleted_at IS NULL
         WHERE a.id = ? AND a.deleted_at IS NULL
-      `).get(attendeeId) as (ScheduleTimes & { title: string | null } & Pick<DailyAttendance, 'name' | 'number' | 'attendeeType'>) | undefined
+      `).get(attendeeId) as (ScheduleTimes & { title: string | null; status: AttendeeStatus } &
+        Pick<DailyAttendance, 'name' | 'number' | 'attendeeType'>) | undefined
       if (!attendee) throw new Error('Student was not found.')
       const expected = expectedTimes(attendee, date)
-      const previous = this.db.prepare(`SELECT ${dailyAttendanceFields}
+      const previous = this.db.prepare(`SELECT ${dailyAttendanceFields}, t.deleted_at AS deletedAt
         ${attendanceSource} WHERE t.attendee_id = ? AND t.date_logged = ? AND t.is_test = 0
-      `).get(attendeeId, date) as DailyAttendance | undefined
+      `).get(attendeeId, date) as (DailyAttendance & { deletedAt: string | null }) | undefined
+      if (attendee.status === 'Archived' && (!previous || previous.deletedAt !== null)) {
+        throw new Error('Restore the attendee before adding new attendance.')
+      }
       const late = Number(expected.scheduled && timeIn !== null && timeIn > expected.timeIn)
       const undertime = Number(expected.scheduled && timeOut !== null && timeOut < expected.timeOut)
       const saved = this.db.prepare(`
@@ -407,12 +682,17 @@ export class AttendanceDatabase {
     const base = { uid: rfid, tappedAt }
     return this.db.transaction((): ScanResult => {
       const attendee = this.db.prepare(`
-        SELECT a.id, a.school_id AS number, ${historicalAttendeeName} AS name,
-          a.attendee_type AS attendeeType, a.schedule_id AS scheduleId
+        SELECT a.id, a.school_id AS number, ${historicalAttendeeName} AS name, ${attendeeName} AS profileName,
+          a.attendee_type AS attendeeType, a.schedule_id AS scheduleId, a.status, a.is_active AS enabled
         FROM attendees a JOIN rfids r ON r.rfid = a.rfid
-        WHERE a.rfid = ? AND a.deleted_at IS NULL AND a.is_active = 1
-      `).get(rfid) as { id: number; number: string; name: string; attendeeType: AttendeeType | null; scheduleId: number | null } | undefined
+        WHERE a.rfid = ? AND a.deleted_at IS NULL
+      `).get(rfid) as (Pick<AttendeeRow, 'id' | 'number' | 'name' | 'attendeeType' | 'scheduleId' | 'status'> &
+        { enabled: number; profileName: string }) | undefined
       if (!attendee) return { ...base, kind: 'unregistered', message: 'Unregistered card' }
+      if (attendee.status === 'Archived' || !attendee.enabled) {
+        return { ...base, kind: 'unavailable', severity: 'error', name: attendee.profileName,
+          message: 'Attendance for this attendee is disabled. Please contact the administrator.' }
+      }
 
       const known = { ...base, name: attendee.name }
       const instant = new Date(tappedAt)
@@ -423,7 +703,7 @@ export class AttendanceDatabase {
         ${attendanceSource} WHERE t.attendee_id = ? AND t.date_logged = ? AND t.is_test = ?
       `).get(attendee.id, date, Number(test)) as (DailyAttendance & StoredAttendance & { lastScanAt: string | null }) | undefined
       if (previous?.archived || previous?.deletedAt) {
-        return { ...known, kind: 'unavailable', message: 'Today’s attendance record is archived or deleted' }
+        return { ...known, kind: 'unavailable', severity: 'error', message: 'Today’s attendance record is archived or deleted' }
       }
       let scheduledIn = previous?.scheduledIn
       let scheduledOut = previous?.scheduledOut
@@ -545,7 +825,7 @@ export class AttendanceDatabase {
   }
 
   report(filters: ReportFilters): Report {
-    const rows = this.db.prepare(`${attendanceRows} WHERE ${visibleAttendance} AND t.is_test = 0
+    const rows = this.db.prepare(`${attendanceRows} WHERE ${visibleAttendance} AND a.status = 'Active' AND t.is_test = 0
       AND ${dateRangeFilter}
       AND (@subject = '' OR json_extract(c.value, '$.subject') = @subject COLLATE NOCASE)
       AND (@section = '' OR json_extract(c.value, '$.section') = @section COLLATE NOCASE)
@@ -553,7 +833,7 @@ export class AttendanceDatabase {
     `).all(filters) as RecordRow[]
     const labels = this.db.prepare(`
       SELECT DISTINCT json_extract(c.value, '$.subject') AS subject, json_extract(c.value, '$.section') AS section
-      ${attendanceSource} WHERE ${visibleAttendance} AND t.is_test = 0 AND c.id IS NOT NULL
+      ${attendanceSource} WHERE ${visibleAttendance} AND a.status = 'Active' AND t.is_test = 0 AND c.id IS NOT NULL
     `).all() as Pick<ClassGroup, 'subject' | 'section'>[]
     const { classes } = readSessionState(this.db)
     const groups = [...classes, ...labels]
@@ -568,16 +848,16 @@ export class AttendanceDatabase {
     const first = this.db.prepare(`
       SELECT min(firstDate) FROM (
         SELECT min(t.date_logged) AS firstDate ${attendanceSource}
-        WHERE ${officialOjtAttendance} AND strftime('%w', t.date_logged) BETWEEN '1' AND '5' AND t.date_logged <= ?
+        WHERE ${officialAttendanceByType} AND strftime('%w', t.date_logged) BETWEEN '1' AND '5' AND t.date_logged <= @date
         UNION ALL
-        SELECT min(date(created_at, '+8 hours')) FROM attendees WHERE attendee_type = 'OJT'
+        SELECT min(date(created_at, '+8 hours')) FROM attendees WHERE attendee_type = 'OJT' AND status = 'Active'
       )
-    `).pluck().get(date) as string | null
+    `).pluck().get({ date, types: JSON.stringify(['OJT']) }) as string | null
     return ojtWeeks(first, date)
   }
 
   ojtWeeklyReport(from: string, now = new Date()): OjtWeeklyReport {
-    return this.weeklyReport(from, now, false)
+    return this.weeklyReport(from, now)
   }
 
   ojtReportSnapshot(from: string, now = new Date()): OjtReportSnapshot {
@@ -585,33 +865,59 @@ export class AttendanceDatabase {
     return { week, sheets }
   }
 
-  private weeklyReport(from: string, now: Date, actualOnly: boolean): OjtWeeklyReport {
+  private weeklyReport(from: string, now: Date, issue = false): OjtWeeklyReport {
     const clock = attendanceClock(now)
     return this.db.transaction(() => {
       if (!this.ojtReportWeeks(now).some(week => week.from === from)) throw new Error('This reporting week is unavailable.')
       const week = ojtWeek(from, clock.date)
-      const range = { from, to: week.to, today: clock.date }
-      const roster = this.db.prepare(`
-        SELECT a.id AS attendeeId, a.school_id AS number, ${attendeeName} AS name, a.schedule_id AS scheduleId,
+      const { roster, scans, events } = this.reportAttendance(week, clock.date, ['OJT'])
+      return buildOjtReport(week, roster, scans, events, clock, issue)
+    })()
+  }
+
+  cutoffReportPeriods(now = new Date()) {
+    const { date } = attendanceClock(now)
+    const first = this.db.prepare(`
+      SELECT min(t.date_logged) ${attendanceSource}
+      WHERE ${officialAttendanceByType} AND t.date_logged <= @date
+    `).pluck().get({ date, types: JSON.stringify(cutoffAttendeeTypes) }) as string | null
+    return cutoffPeriods(first, date)
+  }
+
+  cutoffAttendanceReport(from: string, filter: CutoffFilter, now = new Date()) {
+    const clock = attendanceClock(now)
+    return this.db.transaction(() => {
+      const period = this.cutoffReportPeriods(now).find(candidate => candidate.from === from)
+      if (!period) throw new Error('This attendance cutoff is unavailable.')
+      const { roster, scans, events } = this.reportAttendance(period, clock.date, cutoffAttendeeTypes)
+      return buildCutoffReport(period, roster, scans, events, clock, filter)
+    })()
+  }
+
+  private reportAttendance<Type extends 'OJT' | CutoffAttendeeType>({ from, to }: Pick<OjtWeek, 'from' | 'to'>,
+    today: string, types: readonly Type[]) {
+    const range = { from, to, today, types: JSON.stringify(types) }
+    const roster = this.db.prepare(`
+        SELECT a.id AS attendeeId, a.school_id AS number, ${attendeeName} AS name, a.schedule_id AS scheduleId, a.attendee_type AS attendeeType,
           date(a.created_at, '+8 hours') AS startDate, date(a.deleted_at, '+8 hours') AS endDate
         FROM attendees a
-        WHERE a.attendee_type = 'OJT' AND a.is_active = 1 AND date(a.created_at, '+8 hours') <= min(@to, @today)
+        WHERE a.attendee_type IN (SELECT value FROM json_each(@types)) AND a.is_active = 1 AND a.status = 'Active'
+          AND date(a.created_at, '+8 hours') <= min(@to, @today)
           AND (a.deleted_at IS NULL OR date(a.deleted_at, '+8 hours') >= @from)
-      `).all(range) as (Omit<OjtRosterEntry, 'schedule'> & { scheduleId: number | null })[]
-      const schedules = this.db.prepare('SELECT * FROM schedules').all() as ScheduleRow[]
-      const schedulesById = new Map(schedules.map(schedule => [schedule.id, schedule]))
-      const scans = this.db.prepare(`
-        SELECT ${dailyAttendanceFields}, t.attendee_id AS attendeeId, t.date_logged AS date
-        ${attendanceSource} WHERE ${officialOjtAttendance} AND t.date_logged BETWEEN @from AND min(@to, @today)
+    `).all(range) as (Omit<OjtRosterEntry, 'schedule'> & { scheduleId: number | null; attendeeType: Type })[]
+    const schedules = this.db.prepare('SELECT * FROM schedules').all() as ScheduleRow[]
+    const schedulesById = new Map(schedules.map(schedule => [schedule.id, schedule]))
+    const scans = this.db.prepare(`
+        SELECT ${dailyAttendanceFields}, ${scanContextFields}, t.attendee_id AS attendeeId, t.date_logged AS date
+        ${attendanceSource} WHERE ${officialAttendanceByType} AND t.date_logged BETWEEN @from AND min(@to, @today)
         ORDER BY t.date_logged
-      `).all(range) as OjtScan[]
-      const holidays = this.db.prepare(`
-        SELECT start_date AS "from", end_date AS "to" FROM holidays
-        WHERE is_ojts = 1 AND start_date <= @to AND end_date >= @from
-      `).all({ from, to: week.to }) as { from: string; to: string }[]
-      return buildOjtReport(week, roster.map(({ scheduleId, ...entry }) => ({
+    `).all(range) as (OjtScan & { attendeeType: Type })[]
+    return {
+      roster: roster.map(({ scheduleId, ...entry }) => ({
         ...entry, schedule: scheduleId === null ? undefined : schedulesById.get(scheduleId),
-      })), scans, holidays, clock, actualOnly)
-    })()
+      })),
+      scans,
+      events: this.calendarEvents(false, from, to),
+    }
   }
 }

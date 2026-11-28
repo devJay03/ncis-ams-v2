@@ -10,7 +10,10 @@ const { CardReader } = require('../dist-electron/electron/reader')
 const { timeInRemark, timeOutRemark } = require('../dist-electron/electron/schedule')
 const { scheduleTimeFields } = require('../dist-electron/shared/schedule')
 const { attendancePage, attendancePageSize, filterAndSortAttendance } = require('../dist-electron/shared/attendance-table')
-const { renderedHours, weekLabel } = require('../dist-electron/shared/ojt-weekly')
+const { formatAttendanceTime, parseAttendanceTime } = require('../dist-electron/shared/attendance-time')
+const { cutoffPeriods, cutoffDates, sortCutoffs } = require('../dist-electron/shared/cutoff-report')
+const { cutoffAttendanceHtml } = require('../dist-electron/electron/weekly-attendance-pdf')
+const { renderedHours, weekLabel, weeklyTotals } = require('../dist-electron/shared/ojt-weekly')
 
 const monday = new Date('2026-11-30T09:00:00+08:00')
 const mondayTimes = Object.fromEntries(scheduleTimeFields.map(field => [field, null]))
@@ -38,6 +41,224 @@ function fixture(t) {
     },
   }
 }
+
+test('AM/PM time formatting and entry preserve noon, midnight, Manila timezone, and optional seconds', () => {
+  assert.equal(formatAttendanceTime('00:00:42'), '12:00 AM')
+  assert.equal(formatAttendanceTime('12:00:00'), '12:00 PM')
+  assert.equal(formatAttendanceTime('17:05'), '5:05 PM')
+  assert.equal(formatAttendanceTime(new Date('2026-11-29T16:00:42Z'), { seconds: true }), '12:00:42 AM')
+  assert.equal(formatAttendanceTime(null), 'N/A')
+  assert.equal(formatAttendanceTime(null, { fallback: 'Pending' }), 'Pending')
+  assert.equal(parseAttendanceTime('12:00 AM'), '00:00:00')
+  assert.equal(parseAttendanceTime('12:00 PM'), '12:00:00')
+  assert.equal(parseAttendanceTime('5:05:42 pm'), '17:05:42')
+  assert.equal(parseAttendanceTime('17:05 PM'), null)
+})
+
+test('dashboard counts unique time-ins in the Manila week and isolates simulated attendance', t => {
+  const { app, sql } = fixture(t)
+  app.saveStudent({ number: '0002', name: 'Time Out Only' })
+  app.saveStudent({ number: '0003', name: 'Second Time In' })
+  app.saveStudent({ number: '0004', name: 'Inactive Attendee' })
+  app.saveStudent({ number: '0005', name: 'Deleted Attendee' })
+  sql.exec(`
+    UPDATE attendees SET schedule_id = 1 WHERE id = 1;
+    UPDATE attendees SET is_active = 0 WHERE id = 4;
+    UPDATE attendees SET deleted_at = '2026-12-01T00:00:00Z' WHERE id = 5;
+  `)
+  app.recordDailyTap('00AF', '2026-11-30T00:00:00Z')
+  app.recordDailyTap('00AF', '2026-11-30T09:00:00Z')
+  app.recordDailyTap('00AF', '2026-11-30T09:30:00Z')
+  app.saveDailyAttendance(2, '2026-11-30', null, '17:00:00')
+  app.saveDailyAttendance(3, '2026-11-30', '09:00:00', null)
+  app.saveDailyAttendance(3, '2026-12-02', '09:00:00', null)
+  sql.exec("UPDATE attendances SET is_archived = 1 WHERE date_logged = '2026-12-02'")
+  app.saveDailyAttendance(1, '2026-12-05', '08:00:00', null)
+  app.saveDailyAttendance(1, '2026-12-06', '08:00:00', null)
+  app.recordDailyTap('00AF', '2026-12-01T02:00:00Z', true)
+
+  const onMonday = app.snapshot(new Date('2026-11-29T16:00:00Z')).dashboard
+  assert.equal(onMonday.activeAttendees, 3)
+  assert.equal(onMonday.today, 2)
+  assert.deepEqual(onMonday.week.map(day => [day.date, day.count]), [
+    ['2026-11-30', 2], ['2026-12-01', 0], ['2026-12-02', 0],
+    ['2026-12-03', 0], ['2026-12-04', 0], ['2026-12-05', 1],
+  ])
+  const onSunday = app.snapshot(new Date('2026-12-06T15:59:59Z')).dashboard
+  assert.equal(onSunday.today, 1)
+  assert.deepEqual(onSunday.week, onMonday.week)
+  const nextWeek = app.snapshot(new Date('2026-12-06T16:00:00Z')).dashboard
+  assert.equal(nextWeek.today, 0)
+  assert.deepEqual(nextWeek.week[0], { date: '2026-12-07', count: 0 })
+  const simulated = app.snapshot(new Date('2026-12-01T02:00:00Z'), true).dashboard
+  assert.equal(simulated.today, 1)
+  assert.deepEqual(simulated.week.map(day => day.count), [0, 1, 0, 0, 0, 0])
+  assert.equal(app.snapshot(new Date('9999-12-31T00:00:00Z')).dashboard.today, 0)
+})
+
+test('archived attendees retain history and card assignments while scans are blocked until restore', t => {
+  const { app, sql, reopen } = fixture(t)
+  app.saveStudent({ number: '0002', name: 'Second attendee' })
+  app.saveStudent({ number: '0003', name: 'Deleted attendee' })
+  sql.exec(`
+    UPDATE attendees SET schedule_id = 1 WHERE id = 1;
+    UPDATE attendees SET deleted_at = '2026-11-30T00:00:00Z' WHERE id = 3;
+  `)
+  const first = app.recordDailyTap('00AF', '2026-11-30T00:00:00Z')
+  assert.equal(first.kind, 'recorded')
+  assert.equal(app.setAttendeeStatus([1, 3, 99], 'Archived'), 1)
+  assert.equal(app.setAttendeeStatus([1, 2, 2], 'Archived'), 1)
+  const current = reopen()
+  const before = current.snapshot(monday)
+  const attendanceRows = sql.prepare('SELECT * FROM attendances')
+  const savedRows = attendanceRows.all()
+  assert.equal(before.dashboard.activeAttendees, 0)
+  assert.equal(before.dashboard.today, 0)
+  assert.deepEqual(before.attendees.map(row => [row.status, row.uid]), [['Archived', '00AF'], ['Archived', null]])
+  for (const [stamp, testScan] of [['2026-11-30T09:00:00Z', false], ['2026-12-01T02:00:00Z', false], ['2026-12-01T02:00:00Z', true]]) {
+    const result = current.recordDailyTap('00AF', stamp, testScan)
+    assert.equal(result.kind, 'unavailable')
+    assert.equal(result.severity, 'error')
+    assert.equal(result.name, 'Casey Sample')
+    assert.match(result.message, /attendance for this attendee is disabled/i)
+  }
+  assert.throws(() => current.saveDailyAttendance(1, '2026-12-01', '10:00:00', null), /restore the attendee/i)
+  assert.deepEqual(attendanceRows.all(), savedRows)
+  assert.deepEqual(before.dailyAttendance, [])
+  const filters = { from: '', to: '', subject: '', section: '' }
+  assert.deepEqual(current.report(filters).rows, [])
+  assert.equal(current.attendeeAttendance({ attendeeId: 1, from: '', to: '' }, false)[0].id, first.attendanceId)
+  sql.prepare('UPDATE attendees SET is_active = 0 WHERE id = 1').run()
+  sql.prepare("UPDATE attendees SET status = 'Active' WHERE id = 1").run()
+  const disabled = current.recordDailyTap('00AF', '2026-11-30T09:00:00Z')
+  assert.equal(disabled.severity, 'error')
+  assert.equal(disabled.name, 'Casey Sample')
+  assert.deepEqual(attendanceRows.all(), savedRows)
+  sql.prepare("UPDATE attendees SET status = 'Archived' WHERE id = 1").run()
+  assert.equal(current.setAttendeeStatus([1], 'Active'), 1)
+  assert.equal(current.setAttendeeStatus([1, 2], 'Active'), 1)
+  assert.equal(current.snapshot(monday).dashboard.activeAttendees, 2)
+  assert.equal(current.snapshot(monday).dashboard.today, 1)
+  assert.equal(current.report(filters).rows.length, 1)
+  const resumed = current.recordDailyTap('00AF', '2026-11-30T09:00:00Z')
+  assert.equal(resumed.kind, 'recorded')
+  assert.equal(resumed.attendanceId, first.attendanceId)
+})
+
+test('weekly and cutoff previews and totals exclude archived attendees', t => {
+  const { app, sql } = fixture(t)
+  const from = '2026-11-30'
+  const now = new Date('2026-12-01T20:00:00+08:00')
+  const report = type => type === 'OJT' ? app.ojtWeeklyReport(from, now) : app.cutoffAttendanceReport('2026-11-26', type, now)
+  const insert = sql.prepare(`INSERT INTO attendees (school_id, fname, lname, attendee_type, schedule_id, created_at)
+    VALUES (?, ?, 'Sample', ?, 1, '2026-11-30T00:00:00Z') RETURNING id`).pluck()
+  const ids = []
+  for (const type of ['OJT', 'Faculty', 'Staff']) {
+    const scanned = insert.get(type + '-1', 'Present', type)
+    const absent = insert.get(type + '-2', 'Absent', type)
+    app.saveDailyAttendance(scanned, from, '08:00:00', '17:00:00')
+    ids.push(scanned, absent)
+    const before = report(type)
+    assert.equal(before.sheets.length, 2)
+    assert(weeklyTotals(before.rows).absences > 0)
+    app.setAttendeeStatus([scanned, absent], 'Archived')
+    const after = report(type)
+    assert.deepEqual(after.sheets, [])
+    assert.equal(weeklyTotals(after.rows).absences, 0)
+    assert.equal(weeklyTotals(after.rows).workedSeconds, 0)
+  }
+  app.saveCalendarEvent({ name: 'Orientation', type: 'Special Event', startDate: from, endDate: from,
+    startTime: '08:00:00', endTime: '09:00:00' })
+  const eventDay = new Date('2026-11-30T20:00:00+08:00')
+  assert.deepEqual(app.snapshot(eventDay).dashboard.todayEvents, { fullyExcused: 0, required: 0, absent: 0 })
+  app.setAttendeeStatus(ids, 'Active')
+  assert.equal(app.snapshot(eventDay).dashboard.today, 3)
+  assert.equal(app.snapshot(eventDay).dashboard.todayEvents.absent, 3)
+  for (const type of ['OJT', 'Faculty', 'Staff']) assert.equal(report(type).sheets.length, 2)
+})
+
+test('cutoff periods are inclusive, continuous, and sortable across month and year transitions', () => {
+  assert.deepEqual(cutoffPeriods(null, '2026-01-01'), [{ from: '2025-12-26', to: '2026-01-10', status: 'Ongoing' }])
+  assert.deepEqual(cutoffPeriods('2024-02-29', '2024-03-25'), [
+    { from: '2024-03-11', to: '2024-03-25', status: 'Ongoing' },
+    { from: '2024-02-26', to: '2024-03-10', status: 'Completed' },
+  ])
+  assert.equal(cutoffDates(cutoffPeriods(null, '2024-03-10')[0]).length, 14)
+  assert.equal(cutoffDates(cutoffPeriods(null, '2025-03-10')[0]).length, 13)
+  const periods = cutoffPeriods('2025-12-25', '2026-01-11')
+  assert.deepEqual(periods, [
+    { from: '2026-01-11', to: '2026-01-25', status: 'Ongoing' },
+    { from: '2025-12-26', to: '2026-01-10', status: 'Completed' },
+    { from: '2025-12-11', to: '2025-12-25', status: 'Completed' },
+  ])
+  assert.deepEqual(sortCutoffs(periods, 'to', 'ascending'), [...periods].reverse())
+  assert.deepEqual(sortCutoffs([...periods].reverse(), 'from', 'descending'), periods)
+  assert.equal(cutoffPeriods('2026-01-11', '2026-01-10').length, 1)
+})
+
+test('cutoff reports and export include both endpoints and filter the recorded attendee type', t => {
+  const { app, sql } = fixture(t)
+  const { lastInsertRowid: staff } = sql.prepare(`
+    INSERT INTO attendees (school_id, fname, lname, attendee_type, schedule_id, created_at)
+    VALUES ('ST-2', 'Staff', 'Example', 'Staff', 1, '2025-11-20T00:00:00Z')
+  `).run()
+  sql.exec("UPDATE attendees SET schedule_id = 1, attendee_type = 'Faculty', created_at = '2025-11-20T00:00:00Z' WHERE id = 1")
+  const from = '2025-12-26'
+  const to = '2026-01-10'
+  const lastDay = new Date('2026-01-10T15:59:59Z')
+  const nextDay = new Date('2026-01-10T16:00:00Z')
+  assert.deepEqual(app.cutoffReportPeriods(lastDay), [{ from, to, status: 'Ongoing' }])
+  app.saveDailyAttendance(1, '2025-12-25', '08:00:00', '17:00:00')
+  app.saveDailyAttendance(1, from, '08:00:00', '17:00:00')
+  app.saveDailyAttendance(staff, to, '09:00:00', '12:00:00')
+  app.saveDailyAttendance(staff, '2026-01-11', '08:00:00', '17:00:00')
+  app.saveCalendarEvent({ name: 'Cutoff holiday', type: 'Holiday', startDate: '2025-12-29', endDate: '2025-12-29',
+    startTime: null, endTime: null })
+  assert.equal(app.cutoffReportPeriods(lastDay)[0].status, 'Ongoing')
+  assert.equal(app.cutoffReportPeriods(nextDay)[1].status, 'Completed')
+  assert.throws(() => app.cutoffAttendanceReport('2026-01-11', 'All', lastDay), /unavailable/)
+  assert.throws(() => app.cutoffAttendanceReport('2025-12-29', 'All', nextDay), /unavailable/)
+  sql.exec("UPDATE attendees SET attendee_type = 'Staff' WHERE id = 1")
+  const all = app.cutoffAttendanceReport(from, 'All', nextDay)
+  assert.equal(all.rows.length, 32)
+  assert.deepEqual(all.rows.filter(row => row.timeIn).map(row => [row.date, row.attendeeType, row.renderedSeconds]),
+    [[from, 'Faculty', 9 * 3600], [to, 'Staff', 3 * 3600]])
+  assert.equal(all.rows.find(row => row.date === '2025-12-29' && row.attendeeId === 1).remarks, 'Holiday')
+  const faculty = app.cutoffAttendanceReport(from, 'Faculty', nextDay)
+  assert.equal(faculty.rows.length, 1)
+  assert.equal(faculty.rows[0].date, from)
+  assert.equal(app.cutoffAttendanceReport(from, 'Staff', nextDay).rows.some(row => row.attendeeType === 'Faculty'), false)
+  const html = cutoffAttendanceHtml(faculty, 'Faculty')
+  assert.match(html, /Faculty &amp; Staff Cutoff Attendance Report/)
+  assert.match(html, /December 26, 2025.*January 10, 2026.*Completed.*Faculty/)
+  assert.match(html, /Casey Sample.*Faculty/)
+  assert.match(html, /Required.*Excused.*Worked/)
+  assert.doesNotMatch(html, /Staff Example|Weekly Attendance Report/)
+})
+
+test('attendee history is read-only, uses inclusive dates, and isolates simulated rows', t => {
+  const { app, sql } = fixture(t)
+  sql.exec("UPDATE attendees SET schedule_id = 1, attendee_type = 'Staff' WHERE id = 1")
+  app.saveStudent({ number: '0002', name: 'Another Attendee' })
+  app.saveDailyAttendance(2, '2026-11-30', '08:00:00', null)
+  const first = app.recordDailyTap('00AF', '2026-11-30T00:30:00Z')
+  app.recordDailyTap('00AF', '2026-12-01T02:00:00Z')
+  const simulated = app.recordDailyTap('00AF', '2026-11-30T01:00:00Z', true)
+  app.recordDailyTap('00AF', '2026-12-07T00:00:00Z')
+  sql.prepare("UPDATE attendances SET is_archived = 1 WHERE date_logged = '2026-12-07'").run()
+  const all = { attendeeId: 1, from: '', to: '' }
+  const range = { ...all, from: '2026-11-30', to: '2026-12-01' }
+  assert.deepEqual(app.attendeeAttendance(range, false).map(row => [row.dateLogged, row.timeOut]), [
+    ['2026-12-01', null], ['2026-11-30', null],
+  ])
+  assert.deepEqual(app.attendeeAttendance({ ...range, to: range.from }, false), [{
+    id: first.attendanceId, dateLogged: range.from, timeIn: '08:30:00', timeOut: null, timeInRemark: 'Late', timeOutRemark: null,
+  }])
+  assert.deepEqual(app.attendeeAttendance(all, true).map(row => row.id), [simulated.attendanceId])
+  assert.equal(app.attendeeAttendance(all, false).length, 2)
+  assert.deepEqual(app.attendeeAttendance({ ...all, attendeeId: 999 }, false), [])
+  assert.equal(sql.prepare('SELECT count(*) FROM attendances').pluck().get(), 5)
+})
 
 test('remarks classify exact boundaries and the first instant beyond the grace period', () => {
   assert.equal(timeInRemark('07:50:00', '08:00:00'), 'On Time')
@@ -102,7 +323,9 @@ test('OJT weekly reports use Manila dates, survive reopening, and reflect offici
   const casey = completed.sheets.find(sheet => sheet.number === '0001')
   assert.equal(casey.days[0].remarks, 'Undertime')
   assert.equal(renderedHours(casey.days.reduce((total, day) => total + (day.renderedSeconds ?? 0), 0)), '08:25:00')
-  assert.deepEqual(casey.days[1], { date: '2026-12-01', timeIn: null, timeOut: null, renderedSeconds: null, remarks: 'Holiday' })
+  assert.deepEqual([casey.days[1].timeIn, casey.days[1].timeOut, casey.days[1].renderedSeconds,
+    casey.days[1].remarks, casey.days[1].requiredSeconds, casey.days[1].excuse.excusedSeconds],
+  [null, null, null, 'Holiday', 0, 32400])
   assert.equal(casey.days[2].remarks, 'Not scheduled')
   assert.equal(completed.sheets.find(sheet => sheet.number === '0006').days[0].remarks, 'Outside OJT roster')
   const missedWeek = reopened.ojtWeeklyReport('2026-11-23', saturday)
@@ -111,6 +334,77 @@ test('OJT weekly reports use Manila dates, survive reopening, and reflect offici
   assert.equal(sql.prepare('SELECT count(*) FROM attendances').pluck().get(), 7)
   sql.exec("UPDATE attendees SET attendee_type = 'Staff' WHERE id = 2")
   assert.equal(reopened.ojtWeeklyReport(from, saturday).sheets.find(sheet => sheet.number === '0002').days[0].renderedSeconds, 31500)
+})
+
+test('calendar edits recalculate historical attendance across attendee types without changing saved scans', t => {
+  const { app, sql } = fixture(t)
+  sql.exec(`
+    UPDATE attendees SET schedule_id = 1, attendee_type = 'OJT', created_at = '2026-11-20T00:00:00Z';
+    INSERT INTO attendees (school_id, fname, lname, attendee_type, schedule_id, created_at) VALUES
+      ('0002', 'Faculty', 'Sample', 'Faculty', 1, '2026-11-20T00:00:00Z'),
+      ('0003', 'Staff', 'Sample', 'Staff', 1, '2026-11-20T00:00:00Z'),
+      ('0004', 'Officer', 'Sample', 'Officer', 1, '2026-11-20T00:00:00Z');
+  `)
+  const from = '2026-11-30'
+  const to = '2026-12-01'
+  const now = new Date('2026-12-05T12:00:00+08:00')
+  const cutoff = new Date('2026-11-30T17:00:00+08:00')
+  const history = () => app.attendeeAttendance({ attendeeId: 1, from, to }, false, now)
+  const report = type => (type === 'OJT' ? app.ojtWeeklyReport(from, now) :
+    app.cutoffAttendanceReport('2026-11-26', type, now)).sheets[0]
+  app.recordDailyTap('00AF', '2026-11-30T02:15:00.001Z')
+  app.recordDailyTap('00AF', '2026-11-30T07:30:00.000Z')
+  const before = sql.prepare('SELECT * FROM attendances').all()
+  const start = { name: 'Morning assembly', type: 'Special Event', startDate: from, endDate: to,
+    startTime: '07:00:00', endTime: '10:00:00' }
+  assert.throws(() => app.saveCalendarEvent({ ...start, name: ' ' }), /event name/)
+  assert.throws(() => app.saveCalendarEvent({ ...start, endDate: '2026-11-29' }), /end date/)
+  assert.throws(() => app.saveCalendarEvent({ ...start, startDate: '2026-11-31' }), /valid/)
+  assert.throws(() => app.saveCalendarEvent({ ...start, endTime: null }), /both times/)
+  assert.throws(() => app.saveCalendarEvent({ ...start, endTime: '07:00:00' }), /after/)
+  app.saveCalendarEvent(start)
+  assert.throws(() => app.saveCalendarEvent({ ...start, name: '  MORNING ASSEMBLY  ' }), /identical/)
+  const original = app.calendarEvents()[0]
+  assert.equal(history()[0].timeInRemark, 'Late', 'one millisecond beyond the adjusted grace period')
+  app.saveCalendarEvent({ name: 'Orientation', type: 'Special Event', startDate: from, endDate: to,
+    startTime: '09:00:00', endTime: '11:00:00' })
+  app.saveCalendarEvent({ name: 'Early closure', type: 'Special Event', startDate: from, endDate: to,
+    startTime: '15:30:00', endTime: '23:59:59' })
+  const [tuesday, monday] = history()
+  assert.equal(monday.timeInRemark, 'On Time')
+  assert.equal(monday.timeOutRemark, 'On Time')
+  assert.equal(monday.excuse.excusedSeconds, 4.5 * 3600)
+  assert.deepEqual(monday.excuse.periods, [{ from: '08:00:00', to: '11:00:00' }, { from: '15:30:00', to: '17:00:00' }])
+  assert.equal(tuesday.excuse.requiredSeconds, 4.5 * 3600)
+  assert.equal(tuesday.remark, 'Absent')
+  assert.equal(tuesday.timeIn, null)
+  assert.equal(report('OJT').days[0].renderedSeconds, 18900, 'worked hours use the recorded times')
+  assert.equal(report('Faculty').days.find(day => day.date === from).remarks, 'Absent')
+  assert.equal(app.snapshot(new Date('2026-11-30T15:29:59+08:00')).dailyAttendance.find(row => row.id === -2).remark,
+    'Awaiting attendance')
+  assert.equal(app.snapshot(new Date('2026-11-30T15:30:00+08:00')).dailyAttendance.find(row => row.id === -2).remark, 'Absent')
+  app.saveCalendarEvent({ ...original, endDate: '2026-12-02', startTime: null, endTime: null, type: 'Holiday' })
+  const today = app.snapshot(cutoff)
+  assert.equal(today.dashboard.today, 1)
+  assert.deepEqual(today.dashboard.todayEvents, { fullyExcused: 4, required: 0, absent: 0 })
+  assert.equal(today.dailyAttendance[0].timeInRemark, null)
+  assert.equal(today.dailyAttendance[0].timeOutRemark, null)
+  assert.match(today.dailyAttendance[0].remark, /Holiday/)
+  assert.equal(today.dailyAttendance.find(row => row.id === -4).timeIn, null)
+  for (const type of ['OJT', 'Faculty', 'Staff']) {
+    assert.equal(report(type).days.find(day => day.date === '2026-12-02').remarks, 'Not scheduled')
+    assert.equal(weeklyTotals(report(type).days).requiredDays, 0)
+    assert.equal(weeklyTotals(report(type).days).absences, 0)
+  }
+  assert.equal(app.recordDailyTap('00AF', '2026-12-02T00:00:00Z').kind, 'non-working-day')
+  app.deleteCalendarEvent(original.id)
+  assert.equal(report('Faculty').days.find(day => day.date === from).remarks, 'Absent')
+  for (const event of app.calendarEvents()) app.deleteCalendarEvent(event.id)
+  assert.equal(history()[0].timeInRemark, 'Late')
+  assert.equal(history()[0].timeOutRemark, 'Undertime')
+  assert.equal(weeklyTotals(report('Staff').days).requiredDays, 2)
+  assert.equal(weeklyTotals(report('Staff').days).absences, 2)
+  assert.deepEqual(sql.prepare('SELECT * FROM attendances').all(), before)
 })
 
 test('daily taps follow the Manila weekday and overwrite time out after reopening while preserving time in', t => {

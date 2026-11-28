@@ -1,22 +1,28 @@
 import { useCallback, useEffect, useState } from 'react'
-import { ArrowLeft, CalendarDays, Download, Eye, ShieldCheck } from 'lucide-react'
-import { attendanceClock } from '../shared/attendance-time'
-import { renderedHours, reportDayLabel, weekDates, weekLabel, type OjtWeek } from '../shared/ojt-weekly'
+import { ArrowLeft, CalendarDays, Download, Eye, Search, ShieldCheck } from 'lucide-react'
+import { attendanceClock, formatAttendanceTime } from '../shared/attendance-time'
+import { excuseLabel } from '../shared/calendar-event'
+import { cutoffDates, cutoffFilters, sortCutoffs, type CutoffAttendeeType, type CutoffFilter } from '../shared/cutoff-report'
+import { renderedHours, reportDateLabel, reportDayLabel, reportTimes, weekDates, weekLabel, weeklyTotals, type OjtWeek, type OjtWeeklyReport } from '../shared/ojt-weekly'
 import { PageBanner, type Page } from '@/components/desktop-layout'
 import { useApplicationTime } from '@/components/developer-clock'
 import { EmptyState } from '@/components/empty-state'
+import { TablePagination } from '@/components/table-pagination'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { errorText } from '@/lib/utils'
 import type { PageProps } from './app'
+import { AttendanceSortHeader } from './attendance'
 import { OjtVerificationDialog } from './ojt-verification'
 
-type WeeklyProps = Pick<PageProps, 'api' | 'run' | 'busy'> & { navigate: (page: Page) => Promise<boolean> }
+type ReportProps = Pick<PageProps, 'api' | 'run' | 'busy'> & {
+  navigate: (page: Page) => Promise<boolean>
+}
 const pageSize = 15
 
-function useWeeklyData<T>(api: WeeklyProps['api'], request: () => Promise<T>, refreshKey: string) {
+function useReportData<T>(api: ReportProps['api'], request: () => Promise<T>, refreshKey: string) {
   const [data, setData] = useState<T | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [retryCount, setRetryCount] = useState(0)
@@ -57,27 +63,33 @@ function ReportPagination({ page, pages, count, label, setPage }: {
   </nav>
 }
 
-function downloadWeek({ api, run }: WeeklyProps, week: OjtWeek, setReference: (reference: string | null) => void) {
+function downloadReport({ api, run }: ReportProps, from: string, setReference: (reference: string | null) => void, filter?: CutoffFilter) {
   setReference(null)
   void run(async () => {
-    const issue = await api.downloadOjtWeeklyReport(week.from)
+    if (filter) {
+      const saved = await api.downloadCutoffAttendanceReport({ from, filter })
+      if (saved) setReference('')
+      return
+    }
+    const issue = await api.downloadOjtWeeklyReport(from)
     if (issue) setReference(issue.referenceCode)
   }, undefined, { refresh: false })
 }
 
 function IssuedNotice({ reference }: { reference: string | null }) {
-  return reference && <div className="notice" role="status"><span>PDF issued and saved. Reference code <strong>{reference}</strong></span></div>
+  return reference !== null && <div className="notice" role="status">
+    {reference ? <span>PDF issued and saved. Reference code <strong>{reference}</strong></span> : 'PDF saved.'}
+  </div>
 }
 
-export function OjtWeeklyReports(props: WeeklyProps) {
+export function WeeklyReports(props: ReportProps) {
   const { api, busy, navigate } = props
   const [year, setYear] = useState('all')
   const [page, setPage] = useState(1)
   const [issuedReference, setIssuedReference] = useState<string | null>(null)
   const [verifying, setVerifying] = useState(false)
   const clock = attendanceClock(useApplicationTime(null, 15_000))
-  const request = useCallback(() => api.ojtReportWeeks(), [api])
-  const { data, error, retry } = useWeeklyData(api, request, clock.date)
+  const { data, error, retry } = useReportData(api, api.ojtReportWeeks, clock.date)
   const years = [...new Set(data?.flatMap(week => [week.from.slice(0, 4), week.to.slice(0, 4)]))].sort().reverse()
   const selectedYear = years.includes(year) ? year : 'all'
   const matches = data?.filter(week => selectedYear === 'all' ||
@@ -111,10 +123,10 @@ export function OjtWeeklyReports(props: WeeklyProps) {
               <td><strong>{weekLabel(week)}</strong></td>
               <td><span className={week.status === 'Completed' ? 'pill pill-green' : 'pill weekly-ongoing'}>{week.status}</span></td>
               <td><div className="row-actions weekly-actions">
-                <Button variant="outline" disabled={busy} aria-label={`View ${weekLabel(week)}`}
+                <Button disabled={busy} aria-label={`View ${weekLabel(week)}`}
                   onClick={() => void navigate(`reports/ojt-weekly/${week.from}`)}><Eye aria-hidden />View</Button>
-                <Button variant="outline" disabled={busy} aria-label={`Download PDF for ${weekLabel(week)}`}
-                  onClick={() => downloadWeek(props, week, setIssuedReference)}><Download aria-hidden />Download PDF</Button>
+                <Button variant="secondary" disabled={busy} aria-label={`Download PDF for ${weekLabel(week)}`}
+                  onClick={() => downloadReport(props, week.from, setIssuedReference)}><Download aria-hidden />Download PDF</Button>
               </div></td>
             </tr>)}</tbody>
           </table>
@@ -125,70 +137,172 @@ export function OjtWeeklyReports(props: WeeklyProps) {
   </>
 }
 
-export function OjtWeeklyDetails({ from, ...props }: WeeklyProps & { from: string }) {
+export function CutoffReports(props: ReportProps) {
+  const { api, busy, navigate } = props
+  const [year, setYear] = useState('all')
+  const [page, setPage] = useState(1)
+  const [issuedReference, setIssuedReference] = useState<string | null>(null)
+  const [sort, setSort] = useState<{ field: 'from' | 'to'; direction: 'ascending' | 'descending' }>({
+    field: 'from', direction: 'descending',
+  })
+  const clock = attendanceClock(useApplicationTime(null, 15_000))
+  const { data, error, retry } = useReportData(api, api.cutoffReportPeriods, clock.date)
+  const years = [...new Set(data?.map(period => period.from.slice(0, 4)))].sort().reverse()
+  const selectedYear = years.includes(year) ? year : 'all'
+  const matches = sortCutoffs(data?.filter(period => selectedYear === 'all' || period.from.slice(0, 4) === selectedYear) ?? [],
+    sort.field, sort.direction)
+  const pages = Math.max(1, Math.ceil(matches.length / pageSize))
+  const current = Math.min(page, pages)
+
+  function sortHeader(field: 'from' | 'to', label: string) {
+    const direction = sort.field === field ? sort.direction : undefined
+    return <AttendanceSortHeader label={label} direction={direction} onSort={() => {
+      setSort({ field, direction: direction === 'ascending' ? 'descending' : 'ascending' })
+      setPage(1)
+    }} />
+  }
+
+  return <>
+    <PageBanner title="Faculty & Staff Report" subtitle="Cutoffs run from the 11th to the 25th and from the 26th to the 10th of the following month, in Manila time." />
+    <IssuedNotice reference={issuedReference} />
+    <Card>
+      <div className="table-toolbar directory-toolbar">
+        <div><h2>Cutoff periods</h2><p role="status">{error ? 'Reports unavailable' : data ?
+          `${matches.length} ${matches.length === 1 ? 'cutoff' : 'cutoffs'}` : 'Loading cutoff periods…'}</p></div>
+        <Select value={selectedYear} onValueChange={value => { setYear(value); setPage(1) }}>
+          <SelectTrigger className="cutoff-year-filter" aria-label="Cutoff start year" disabled={!years.length}><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All Years</SelectItem>
+            {years.map(value => <SelectItem key={value} value={value}>{value}</SelectItem>)}
+          </SelectContent>
+        </Select>
+      </div>
+      {error ? <ReportError message={error} retry={retry} /> : data && <>
+        <div className="table-scroll weekly-table-region" role="region" aria-label="Attendance cutoffs" tabIndex={0}>
+          <table className="weekly-period-table">
+            <thead><tr>{sortHeader('from', 'Cutoff Start')}{sortHeader('to', 'Cutoff End')}
+              <th scope="col">Status</th><th scope="col" className="right">Actions</th></tr></thead>
+            <tbody>{matches.slice((current - 1) * pageSize, current * pageSize).map(period => <tr key={period.from}>
+              <td><time dateTime={period.from}>{reportDateLabel(period.from)}</time></td>
+              <td><time dateTime={period.to}>{reportDateLabel(period.to)}</time></td>
+              <td><span className={period.status === 'Completed' ? 'pill pill-green' : 'pill weekly-ongoing'}>{period.status}</span></td>
+              <td><div className="row-actions weekly-actions">
+                <Button disabled={busy} aria-label={`View ${weekLabel(period)}`}
+                  onClick={() => void navigate(`reports/faculty-staff/${period.from}`)}><Eye aria-hidden />View</Button>
+                <Button variant="secondary" disabled={busy} aria-label={`Download PDF for ${weekLabel(period)}`}
+                  onClick={() => downloadReport(props, period.from, setIssuedReference, 'All')}><Download aria-hidden />Download PDF</Button>
+              </div></td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+        <TablePagination page={current} pageCount={pages} total={matches.length} label="cutoffs" onPage={setPage} />
+      </>}
+    </Card>
+  </>
+}
+
+type DetailRow = OjtWeeklyReport['rows'][number] & { attendeeType?: CutoffAttendeeType }
+
+export function WeeklyDetails({ from, cutoff, ...props }: ReportProps & { from: string; cutoff: boolean }) {
   const { api, busy, navigate } = props
   const [query, setQuery] = useState('')
   const [date, setDate] = useState('all')
+  const [day, setDay] = useState('all')
+  const [filter, setFilter] = useState<CutoffFilter>('All')
   const [page, setPage] = useState(1)
   const [issuedReference, setIssuedReference] = useState<string | null>(null)
   const clock = attendanceClock(useApplicationTime(null, 15_000))
-  const request = useCallback(() => api.ojtWeeklyReport(from), [api, from])
-  const { data, error, retry } = useWeeklyData(api, request, `${clock.date}T${clock.time.slice(0, 5)}`)
+  const request = useCallback(async (): Promise<{ period: OjtWeek; rows: DetailRow[] }> => {
+    if (cutoff) return api.cutoffAttendanceReport({ from, filter: 'All' })
+    const report = await api.ojtWeeklyReport(from)
+    return { period: report.week, rows: report.rows }
+  }, [api, cutoff, from])
+  const { data, error, retry } = useReportData(api, request, `${clock.date}T${clock.time.slice(0, 5)}`)
   const search = query.trim().toLocaleLowerCase()
-  const matches = data?.rows.filter(row => (date === 'all' || row.date === date) &&
+  const dates = data ? cutoff ? cutoffDates(data.period) : weekDates(data.period.from) : []
+  const matches = data?.rows.filter(row => (filter === 'All' || row.attendeeType === filter) &&
+    (date === 'all' || row.date === date) &&
+    (day === 'all' || reportDayLabel(row.date) === day) &&
     (row.name.toLocaleLowerCase().includes(search) || row.number.toLocaleLowerCase().includes(search))) ?? []
   const pages = Math.max(1, Math.ceil(matches.length / pageSize))
   const current = Math.min(page, pages)
   const rows = matches.slice((current - 1) * pageSize, current * pageSize)
-  const period = data ? weekLabel(data.week) : undefined
+  const period = data ? weekLabel(data.period) : undefined
+  const totals = weeklyTotals(matches)
+  const summary = error ? 'Report unavailable' : data
+    ? `${totals.requiredDays} required days · ${totals.absences} absences · ${renderedHours(totals.requiredSeconds)} required · ${renderedHours(totals.excusedSeconds)} excused · ${renderedHours(totals.workedSeconds)} worked`
+    : cutoff ? 'Loading cutoff attendance…' : 'Loading weekly attendance…'
+  const columns = ['Date', 'Day', cutoff ? 'Attendee Type' : 'ID Number', 'Name', 'Time In', 'Time Out', 'Remarks']
+  const dateFilter = <Select value={date} onValueChange={value => { setDate(value); setPage(1) }}>
+    <SelectTrigger className={cutoff ? 'report-date-filter' : 'report-date-filter ojt-date-filter'}
+      aria-label="Filter by date" disabled={!data}><SelectValue /></SelectTrigger>
+    <SelectContent>
+      <SelectItem value="all">All Dates</SelectItem>
+      {dates.map(value => <SelectItem key={value} value={value}>
+        {`${reportDayLabel(value)}, ${reportDateLabel(value)}`}
+      </SelectItem>)}
+    </SelectContent>
+  </Select>
 
   return <>
-    <PageBanner title="OJT Weekly Attendance Report"
-      subtitle={data?.week.status === 'Ongoing' ? `${period} · Provisional` : period}
-      action={<div className="weekly-banner-actions">
-        <Button variant="outline" disabled={busy} onClick={() => void navigate('reports/ojt-weekly')}><ArrowLeft aria-hidden />Back</Button>
-        <Button disabled={busy || !data || Boolean(error)} onClick={() => { if (data) downloadWeek(props, data.week, setIssuedReference) }}>
+    <PageBanner title={cutoff ? 'Faculty & Staff Cutoff Attendance Report' : 'OJT Weekly Attendance Report'}
+      subtitle={data?.period.status === 'Ongoing' ? `${period} · Provisional` : period}
+      action={<div className="weekly-banner-actions compact-weekly-banner-actions">
+        <Button variant="secondary" disabled={busy}
+          onClick={() => void navigate(cutoff ? 'reports/faculty-staff' : 'reports/ojt-weekly')}><ArrowLeft aria-hidden />Back</Button>
+        <Button disabled={busy || !data || Boolean(error)}
+          onClick={() => { if (data) downloadReport(props, data.period.from, setIssuedReference, cutoff ? filter : undefined) }}>
           <Download aria-hidden />Download PDF
         </Button>
       </div>} />
     <IssuedNotice reference={issuedReference} />
-    <Card>
-      <div className="table-toolbar">
-        <div><h2>Daily attendance</h2><p role="status">{error ? 'Report unavailable' : data ?
-          `${matches.length} ${matches.length === 1 ? 'entry' : 'entries'} · Rendered hours in HH:MM:SS` : 'Loading weekly attendance…'}</p></div>
-        <div className="weekly-filters">
-          <label className="form-label">Search
-            <Input type="search" placeholder="Name or ID number" value={query}
+    <Card className="compact-weekly-report">
+      <div className="table-toolbar directory-toolbar">
+        <div className="directory-filters compact-weekly-filters">
+          <label className="search-box"><Search size={17} aria-hidden />
+            <Input type="search" aria-label={cutoff ? 'Search faculty and staff attendance' : 'Search OJT attendance'}
+              placeholder="Search name or ID" value={query}
               onChange={event => { setQuery(event.target.value); setPage(1) }} />
           </label>
-          <label className="form-label">Date
-            <Select value={date} onValueChange={value => { setDate(value); setPage(1) }}>
-              <SelectTrigger aria-label="Attendance date" disabled={!data}><SelectValue /></SelectTrigger>
-              <SelectContent><SelectItem value="all">All dates</SelectItem>
-                {data && weekDates(data.week.from).map(day =>
-                  <SelectItem key={day} value={day}>{reportDayLabel(day)} · {day}</SelectItem>)}
+          {dateFilter}
+          {cutoff && <>
+            <Select value={day} onValueChange={value => { setDay(value); setPage(1) }}>
+              <SelectTrigger aria-label="Filter by day" disabled={!data}><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Days</SelectItem>
+                {[...new Set(dates.map(reportDayLabel))].map(label => <SelectItem key={label} value={label}>{label}</SelectItem>)}
               </SelectContent>
             </Select>
-          </label>
+            <Select value={filter} onValueChange={(value: CutoffFilter) => { setFilter(value); setPage(1) }}>
+              <SelectTrigger aria-label="Filter by attendee type" disabled={!data}><SelectValue /></SelectTrigger>
+              <SelectContent>{cutoffFilters.map(value => <SelectItem key={value} value={value}>{value}</SelectItem>)}</SelectContent>
+            </Select>
+          </>}
         </div>
       </div>
+      <p className="compact-weekly-summary subtle" role="status">{summary}</p>
       {error ? <ReportError message={error} retry={retry} /> : data && (rows.length ? <>
-        <div className="table-scroll weekly-table-region" role="region" aria-label="Weekly attendance table" tabIndex={0}>
-          <table className="weekly-detail-table">
-            <thead><tr>{['Date', 'Day', 'ID Number', 'Name', 'Time In', 'Time Out', 'Rendered Hours', 'Remarks'].map(label =>
+        <div className="table-scroll weekly-table-region" role="region" aria-label={cutoff ? 'Cutoff attendance table' : 'Weekly attendance table'} tabIndex={0}>
+          <table className={cutoff ? 'compact-weekly-table cutoff-detail-table' : 'compact-weekly-table ojt-detail-table'}>
+            <thead><tr>{columns.map(label =>
               <th scope="col" key={label}>{label}</th>)}</tr></thead>
-            <tbody>{rows.map(row => <tr key={`${row.date}/${row.attendeeId}`}>
-              <td className="weekly-number"><time dateTime={row.date}>{row.date}</time></td><td>{reportDayLabel(row.date)}</td>
-              <td>{row.number}</td><td><strong>{row.name}</strong></td>
-              <td className="weekly-number">{row.timeIn ?? '—'}</td><td className="weekly-number">{row.timeOut ?? '—'}</td>
-              <td className="weekly-number">{renderedHours(row.renderedSeconds)}</td><td>{row.remarks}</td>
-            </tr>)}</tbody>
+            <tbody>{rows.map(row => {
+              const [timeIn, timeOut] = cutoff
+                ? [formatAttendanceTime(row.timeIn), formatAttendanceTime(row.timeOut)] : reportTimes(row)
+              return <tr key={`${row.date}/${row.attendeeId}`}>
+                <td className="weekly-number"><time dateTime={row.date}>{row.date}</time></td><td>{reportDayLabel(row.date)}</td>
+                <td>{cutoff ? row.attendeeType : row.number}</td><td><strong>{row.name}</strong></td>
+                <td className="weekly-number">{timeIn}</td><td className="weekly-number">{timeOut}</td>
+                <td>{row.remarks}{row.excuse && <small className="event-remark subtle">{excuseLabel(row.excuse)}</small>}</td>
+              </tr>
+            })}</tbody>
           </table>
         </div>
-        <ReportPagination page={current} pages={pages} count={matches.length} label="entries" setPage={setPage} />
+        <TablePagination page={current} pageCount={pages} total={matches.length} label="entries" onPage={setPage} />
       </> : <EmptyState icon={<CalendarDays size={22} aria-hidden />}
-        title={data.rows.length ? 'No matching attendance' : 'No OJT attendees for this week'}
-        description={data.rows.length ? 'Try a different name, ID number, or date.' : 'There are no OJT attendance entries for this reporting period.'} />)}
+        title={data.rows.length ? 'No matching attendance' : cutoff ? 'No faculty or staff attendance for this cutoff' : 'No OJT attendees for this week'}
+        description={data.rows.length ? cutoff ? 'Try a different name, ID number, date, day, or attendee type.' : 'Try a different name, ID number, or date.'
+          : 'There are no attendance entries for this reporting period.'} />)}
     </Card>
   </>
 }

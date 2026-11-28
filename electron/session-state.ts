@@ -19,6 +19,7 @@ export type SessionState = {
   classes: ClassGroup[]
   active?: HistoricalSession | null
   lastSessionId?: number
+  daily?: { id: number; openedAt: string } | null
 }
 export type DailyAttendanceContext = Pick<DailyAttendance,
   'attendeeType' | 'scheduleTitle' | 'scheduledIn' | 'scheduledOut' | 'timeInRemark' | 'timeOutRemark'> & { lastScanAt: string }

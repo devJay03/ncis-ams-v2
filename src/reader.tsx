@@ -1,7 +1,7 @@
 import { Nfc, RotateCw, Usb } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
-import { localTime } from '@/lib/utils'
+import { formatAttendanceTime } from '../shared/attendance-time'
 import type { PageProps } from './app'
 import { EmptyState } from '@/components/empty-state'
 import { PageBanner } from '@/components/desktop-layout'
@@ -25,7 +25,7 @@ export function ReaderPage({ state, api, run, busy }: PageProps) {
         <thead><tr><th>Card UID</th><th>Read time</th></tr></thead>
         <tbody>{readerTaps.map((tap, index) => <tr key={`${tap.tappedAt}/${index}`}>
           <td>{tap.uid ? <code>{tap.uid}</code> : 'UID could not be read'}</td>
-          <td><time dateTime={tap.tappedAt}>{localTime(tap.tappedAt)}</time></td>
+          <td><time dateTime={tap.tappedAt}>{formatAttendanceTime(new Date(tap.tappedAt), { seconds: true })}</time></td>
         </tr>)}</tbody>
       </table></div> : <EmptyState icon={<Nfc size={22} aria-hidden />} title="No card taps yet" description="Connect the reader and tap a card to display its UID here." />}
     </Card>

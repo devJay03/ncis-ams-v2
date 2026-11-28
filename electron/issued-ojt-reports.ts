@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import { z } from 'zod'
+import { eventTypes } from '../shared/calendar-event'
 import { referenceAlphabet, referencePattern, type OjtIssuance, type OjtReportSnapshot, type OjtVerification } from '../shared/ojt-weekly'
 
 const issuanceFields = `reference_code AS referenceCode, generated_at AS generatedAt,
@@ -26,6 +27,17 @@ const snapshotSchema = z.strictObject({
     days: z.array(z.strictObject({
       date: z.iso.date(), timeIn: z.iso.time({ precision: 0 }).nullable(), timeOut: z.iso.time({ precision: 0 }).nullable(),
       remarks: z.string(), renderedSeconds: z.number().int().nonnegative().nullable(),
+      requiredSeconds: z.number().int().nonnegative().optional(),
+      excuse: z.strictObject({
+        events: z.array(z.strictObject({
+          id: z.number().int(), name: z.string(), type: z.enum(eventTypes),
+          startDate: z.iso.date(), endDate: z.iso.date(),
+          startTime: z.iso.time({ precision: 0 }).nullable(), endTime: z.iso.time({ precision: 0 }).nullable(),
+          isTest: z.literal(false),
+        })),
+        requiredSeconds: z.number().int().nonnegative(), excusedSeconds: z.number().int().positive(),
+        periods: z.array(z.strictObject({ from: z.iso.time({ precision: 0 }), to: z.iso.time({ precision: 0 }) })),
+      }).optional(),
     })).max(5),
   })).nonempty(),
 })

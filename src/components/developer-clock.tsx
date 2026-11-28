@@ -1,10 +1,9 @@
 import { useEffect, useState } from 'react'
 import { FlaskConical } from 'lucide-react'
-import { attendanceTimeZone } from '../../shared/attendance-time'
+import { attendanceTimeZone, formatAttendanceTime } from '../../shared/attendance-time'
 
 const clockLabel = new Intl.DateTimeFormat('en-PH', {
   timeZone: attendanceTimeZone, month: 'short', day: 'numeric', year: 'numeric',
-  hour: 'numeric', minute: '2-digit', second: '2-digit',
 })
 
 export function useApplicationTime(offsetMs: number | null, interval = 1000) {
@@ -21,6 +20,6 @@ export function DeveloperClock({ offsetMs }: { offsetMs: number }) {
   const instant = useApplicationTime(offsetMs)
   return <span className="pill developer-clock" title="Simulated date and time in Manila">
     <FlaskConical size={14} aria-hidden /> Developer Mode
-    <time dateTime={instant.toISOString()}>{clockLabel.format(instant)}</time>
+    <time dateTime={instant.toISOString()}>{clockLabel.format(instant)}, {formatAttendanceTime(instant, { seconds: true })}</time>
   </span>
 }

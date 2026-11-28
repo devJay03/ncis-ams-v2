@@ -1,5 +1,6 @@
 import { dayLabel, weekdays } from './schedule'
-import { attendanceClock, attendanceTimeZone } from './attendance-time'
+import { attendanceClock, calendarDate, formatAttendanceTime, shiftDate } from './attendance-time'
+import type { AttendanceExcuse } from './calendar-event'
 
 export type OjtWeek = { from: string; to: string; status: 'Ongoing' | 'Completed' }
 export type OjtDay = {
@@ -8,6 +9,8 @@ export type OjtDay = {
   timeOut: string | null
   renderedSeconds: number | null
   remarks: string
+  requiredSeconds?: number
+  excuse?: AttendanceExcuse
 }
 export type OjtSheet = { attendeeId: number; name: string; number: string; days: OjtDay[] }
 export type OjtWeeklyReport = { week: OjtWeek; sheets: OjtSheet[]; rows: (OjtDay & Omit<OjtSheet, 'days'>)[] }
@@ -25,20 +28,18 @@ export const ojtReportType = 'OJT Weekly Attendance Report'
 export const referenceAlphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
 export const referencePattern = new RegExp(`^EDP(?:-[${referenceAlphabet}]{4}){3}$`)
 
-const calendarDate = (date: string) => new Date(`${date}T00:00:00Z`)
-
-export function shiftDate(date: string, days: number) {
-  const calendar = calendarDate(date)
-  calendar.setUTCDate(calendar.getUTCDate() + days)
-  return calendar.toISOString().slice(0, 10)
+export function weekDates(from: string, length = 5) {
+  return Array.from({ length }, (_, index) => shiftDate(from, index))
 }
 
-export function mondayOf(date: string) {
-  return shiftDate(date, -((calendarDate(date).getUTCDay() + 6) % 7))
-}
-
-export function weekDates(from: string) {
-  return Array.from({ length: 5 }, (_, index) => shiftDate(from, index))
+export function weeklyTotals(days: OjtDay[]) {
+  return days.reduce((total, day) => ({
+    requiredDays: total.requiredDays + Number((day.requiredSeconds ?? 0) > 0),
+    absences: total.absences + Number(day.remarks === 'Absent'),
+    requiredSeconds: total.requiredSeconds + (day.requiredSeconds ?? 0),
+    workedSeconds: total.workedSeconds + (day.renderedSeconds ?? 0),
+    excusedSeconds: total.excusedSeconds + (day.excuse?.excusedSeconds ?? 0),
+  }), { requiredDays: 0, absences: 0, requiredSeconds: 0, workedSeconds: 0, excusedSeconds: 0 })
 }
 
 export function reportDayLabel(date: string) {
@@ -51,16 +52,18 @@ export function reportDateLabel(date: string) {
   return dateFormat.format(calendarDate(date))
 }
 
-const generationFormat = new Intl.DateTimeFormat('en-US', {
-  timeZone: attendanceTimeZone, hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true,
-})
-
 export function generationLabel(timestamp: string) {
-  const instant = new Date(timestamp)
-  return `${reportDateLabel(attendanceClock(instant).date)}, ${generationFormat.format(instant)}`
+  const { date, time } = attendanceClock(new Date(timestamp))
+  return `${reportDateLabel(date)}, ${formatAttendanceTime(time, { seconds: true })}`
 }
 
-export function weekLabel({ from, to }: OjtWeek) {
+export function reportTimes({ timeIn, timeOut, remarks }: Pick<OjtDay, 'timeIn' | 'timeOut' | 'remarks'>) {
+  const fallback = timeIn || timeOut || remarks.startsWith('Missing Time') || remarks === 'Awaiting attendance'
+    ? 'Pending' : 'N/A'
+  return [formatAttendanceTime(timeIn, { fallback }), formatAttendanceTime(timeOut, { fallback })] as const
+}
+
+export function weekLabel({ from, to }: Pick<OjtWeek, 'from' | 'to'>) {
   if (from.slice(0, 7) === to.slice(0, 7)) {
     return dateFormat.format(calendarDate(from)).replace(/, /, `–${Number(to.slice(8))}, `)
   }

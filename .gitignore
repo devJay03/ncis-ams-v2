@@ -3,7 +3,14 @@ dist/
 dist-electron/
 release/
 /build/ojt-converter/
+/build/ojt-attendance-test/
+.vite/
+/coverage/
+*.tsbuildinfo
+*.tmp
+*.temp
 *.log
+/target/
 /src-tauri/target/
 /src-tauri/gen/schemas/
 .env

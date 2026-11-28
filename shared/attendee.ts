@@ -1,5 +1,7 @@
 export const attendeeTypes = ['Staff', 'OJT', 'Officer', 'Faculty'] as const
 export type AttendeeType = typeof attendeeTypes[number]
+export const attendeeStatuses = ['Active', 'Archived'] as const
+export type AttendeeStatus = typeof attendeeStatuses[number]
 export const isAttendeeType = (value: string): value is AttendeeType => attendeeTypes.some(type => type === value)
 
 export type AttendeeFields = {
@@ -19,6 +21,7 @@ export type AttendeeRow = Omit<AttendeeFields, 'scheduleId' | 'attendeeType'> & 
   name: string
   scheduleId: number | null
   attendeeType: AttendeeType | null
+  status: AttendeeStatus
   uid: string | null
 }
 

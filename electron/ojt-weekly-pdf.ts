@@ -9,6 +9,7 @@ import { PDFDocument } from 'pdf-lib'
 import { ojtReportType, type OjtIssuance, type OjtReportSnapshot } from '../shared/ojt-weekly'
 import { openOjtTemplate } from './ojt-weekly-docx'
 import { sha256 } from './issued-ojt-reports'
+import { printWeeklyAttendance } from './weekly-attendance-pdf'
 
 const execute = promisify(execFile)
 const templateName = 'attendance_report.docx'
@@ -69,6 +70,8 @@ export async function printOjtWeeklyReport(report: OjtReportSnapshot, issue: Pic
         merged.addPage(page)
       }
     }
+    const details = await PDFDocument.load(await printWeeklyAttendance(report, 'OJT', issue.referenceCode))
+    for (const page of await merged.copyPages(details, details.getPageIndices())) merged.addPage(page)
     return { pdf: await merged.save(), templateVersion: sha256(source) }
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 5 }).catch(error => {

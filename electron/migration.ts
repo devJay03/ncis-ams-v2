@@ -5,7 +5,7 @@ import { validAttendeeEmail, validAttendeePhone } from '../shared/attendee'
 import type { ClassGroup } from '../shared/attendance'
 import { dailyTime } from './schedule'
 import { isStoredPasswordHash } from './password'
-import { approvedTables, attendanceIndex, attendanceTable, attendeeProfileColumns, issuedReportSchema, issuedReportTriggers, issuedReportsTable, schema, schemaVersion,
+import { approvedTables, attendanceIndex, attendanceTable, attendeeProfileColumns, attendeeStatusUpgrade, calendarUpgrade, issuedReportSchema, issuedReportTriggers, issuedReportsTable, schema, schemaVersion,
   timestampTrigger, timestampTriggers, weekdays } from './schema'
 import { attendanceContextCleanup, attendanceContextPrefix, saveAttendanceContext, saveSessionState, sessionStateKey, type HistoricalSession } from './session-state'
 
@@ -200,7 +200,7 @@ export function initializeDatabase(db: Database.Database) {
     db.pragma('journal_mode = WAL')
     return
   }
-  if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4) {
+  if (typeof version !== 'number' || version < 0 || version > schemaVersion) {
     throw new Error('This database was created by a different version of RFID Attendance.')
   }
 
@@ -214,8 +214,8 @@ export function initializeDatabase(db: Database.Database) {
   try {
     db.transaction(() => {
       if (db.pragma('data_version', { simple: true }) !== previousData) throw new Error('The source changed during backup. Close other database connections and retry.')
-      if (version === 2 || version === 3 || version === 4) {
-        if (approvedTables.some(table => table !== issuedReportsTable && !tables.includes(table))) {
+      if (version >= 2) {
+        if (approvedTables.some(table => (table !== issuedReportsTable || version >= 5) && !tables.includes(table))) {
           throw new Error('The database is missing approved tables.')
         }
         if (version === 2) {
@@ -224,8 +224,10 @@ export function initializeDatabase(db: Database.Database) {
           fillLegacyAttendeeProfile(db)
           db.exec(timestampTrigger('attendees'))
         }
-        if (version !== 4) upgradeAttendance(db)
-        db.exec(issuedReportSchema + issuedReportTriggers)
+        if (version === 2 || version === 3) upgradeAttendance(db)
+        if (version < 5) db.exec(issuedReportSchema + issuedReportTriggers)
+        if (version < 6) db.exec(attendeeStatusUpgrade)
+        db.exec(calendarUpgrade + timestampTrigger('holidays'))
         db.pragma(`user_version = ${schemaVersion}`)
         return
       }

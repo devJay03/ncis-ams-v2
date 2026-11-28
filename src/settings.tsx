@@ -1,18 +1,24 @@
-import { useEffect, useId, useRef, useState, type ComponentProps, type ReactNode } from 'react'
-import { ChevronDown, DatabaseBackup, Download, FlaskConical, LockKeyhole, Search, Upload } from 'lucide-react'
+import { useEffect, useId, useRef, useState, type ComponentProps } from 'react'
+import { ChevronDown, DatabaseBackup, FlaskConical, LockKeyhole, Monitor, Search } from 'lucide-react'
 import { attendanceClock } from '../shared/attendance-time'
-import { passwordChangeError, passwordRequirements, type BackupSelection } from '../shared/settings'
+import { passwordChangeError, passwordRequirements, windowPresets, type DisplaySettings, type WindowMode } from '../shared/settings'
 import { PageBanner } from '@/components/desktop-layout'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { TimePicker } from '@/components/ui/time-picker'
+import { DatabaseConfirmation } from '@/components/database-confirmation'
+import { DatabaseSettings } from './database-settings'
 import type { PageProps } from './app'
 
 type SettingsProps = PageProps & { onRestoreSignOut: () => void }
 
 const sections = [
-  { title: 'Database Backup & Restore', description: 'Download a SQL backup or restore a saved snapshot.',
-    keywords: 'backup recovery export import database SQL archived records', icon: DatabaseBackup, content: BackupSettings },
+  { title: 'Database Management', description: 'Set the backup folder, restore a backup, or reset records.',
+    keywords: 'backup location folder recovery restore import database SQL attendance records', icon: DatabaseBackup, content: DatabaseSettings },
+  { title: 'Display Settings', description: 'Select the desktop window size or use fullscreen.',
+    keywords: 'window resolution monitor size fullscreen display', icon: Monitor, content: DisplaySection },
   { title: 'Developer Mode', description: 'Simulate Manila time and test attendance calculations.',
     keywords: 'clock date time simulation rfid reset unlock', icon: FlaskConical, content: DeveloperSettings },
   { title: 'Password & Authentication', description: 'Change the administrator login password.',
@@ -27,7 +33,7 @@ export function SettingsPage(props: SettingsProps) {
     return terms.every(term => text.includes(term))
   })
   return <>
-    <PageBanner title="Settings" subtitle="Manage database backups, Developer Mode, and your account." />
+    <PageBanner title="Settings" subtitle="Manage the database, display, Developer Mode, and your account." />
     <label className="search-box settings-search">
       <Search size={16} aria-hidden />
       <Input type="search" placeholder="Search settings" aria-label="Search settings"
@@ -51,91 +57,38 @@ function SettingField({ label, ...input }: ComponentProps<typeof Input> & { labe
   return <label className="form-label">{label}<Input {...input} /></label>
 }
 
-function Confirmation({ title, children, action, busy, close, confirm }: {
-  title: string; children: ReactNode; action: string; busy: boolean; close: () => void; confirm: () => void
-}) {
-  const dialog = useRef<HTMLDialogElement>(null)
-  const titleId = useId()
-  useEffect(() => {
-    const element = dialog.current
-    element?.showModal()
-    return () => element?.close()
-  }, [])
-  return <dialog ref={dialog} className="settings-dialog" aria-labelledby={titleId}
-    onCancel={event => { event.preventDefault(); if (!busy) close() }}>
-    <h2 id={titleId}>{title}</h2>
-    <p className="subtle">{children}</p>
-    <div className="settings-actions">
-      <Button variant="outline" autoFocus disabled={busy} onClick={close}>Cancel</Button>
-      <Button variant="destructive" disabled={busy} onClick={confirm}>{busy ? 'Working…' : action}</Button>
-    </div>
-  </dialog>
+function windowModeLabel(mode: WindowMode) {
+  if (mode === 'fit') return 'Fit to screen'
+  if (mode === 'fullscreen') return 'Fullscreen'
+  return windowPresets[mode].join(' × ')
 }
 
-function BackupSettings({ api, run, busy, state, onRestoreSignOut }: SettingsProps) {
-  const [selection, setSelection] = useState<BackupSelection | null>(null)
-  const [confirming, setConfirming] = useState(false)
-  const [downloaded, setDownloaded] = useState('')
-  const [operation, setOperation] = useState<'download' | 'select' | null>(null)
-  const developerMode = state.clock.unlocked
-
+function DisplaySection({ api, run, busy }: PageProps) {
+  const [display, setDisplay] = useState<DisplaySettings>()
+  const [error, setError] = useState('')
   useEffect(() => {
-    if (developerMode) {
-      setSelection(null)
-      setConfirming(false)
+    let active = true
+    const load = () => {
+      void api.getDisplaySettings().then(value => {
+        if (active) { setDisplay(value); setError('') }
+      }).catch(cause => { if (active) setError(cause.message) })
     }
-  }, [developerMode])
+    load()
+    const unsubscribe = api.onChange(load)
+    return () => { active = false; unsubscribe() }
+  }, [api])
 
-  async function download() {
-    setDownloaded('')
-    setOperation('download')
-    await run(async () => setDownloaded(await api.downloadSqlBackup() ?? ''), undefined, { refresh: false })
-    setOperation(null)
-  }
-
-  async function select() {
-    setSelection(null)
-    setOperation('select')
-    await run(async () => {
-      const file = await api.selectSqlBackup()
-      setSelection(file)
-      setConfirming(file !== null)
-    }, undefined, { refresh: false })
-    setOperation(null)
-  }
-
-  async function restore() {
-    if (!selection) return
-    await run(async () => {
-      const result = await api.restoreSqlBackup(selection.token)
-      if (!result.authenticated) onRestoreSignOut()
-    }, 'Database restored. A recovery backup was saved in the app data folder.', { refresh: false })
-    setConfirming(false)
-    setSelection(null)
-    setDownloaded('')
-  }
-
-  return <div className="settings-backup grid gap-3">
-    <p className="subtle max-w-[400px]">SQL backups contain attendance records, personal data, and password hashes. Store them securely.</p>
-    <div className="flex flex-row flex-nowrap items-center gap-3">
-      <Button className="w-auto shrink-0" disabled={busy} onClick={() => void download()}><Download aria-hidden />
-        {operation === 'download' ? 'Saving backup…' : 'Download SQL Backup'}
-      </Button>
-      <Button className="w-auto shrink-0" variant="outline" disabled={busy || developerMode} onClick={() => void select()}><Upload aria-hidden />
-        {operation === 'select' ? 'Selecting and validating…' : 'Restore SQL Backup'}
-      </Button>
-    </div>
-    {developerMode && <p className="subtle">Disable Developer Mode to restore a backup.</p>}
-    {downloaded && <p className="subtle" role="status">Saved <strong>{downloaded}</strong>.</p>}
-    {selection && !developerMode && <div className="settings-actions">
-      <p className="subtle">Selected backup <strong>{selection.filename}</strong></p>
-      <Button variant="ghost" disabled={busy} onClick={() => setConfirming(true)}>Review restore</Button>
-    </div>}
-    {confirming && selection && <Confirmation title="Restore database backup?" action="Replace database" busy={busy}
-      close={() => setConfirming(false)} confirm={() => void restore()}>
-      Restoring <strong>{selection.filename}</strong> replaces current data with the saved snapshot.
-      The app will save a recovery backup first. If the snapshot uses different credentials, sign in with those credentials.
-    </Confirmation>}
+  return <div className="settings-form">
+    <label className="form-label" id="window-size-label">Window size</label>
+    <Select value={display?.current ?? ''} disabled={busy || !display} onValueChange={value => {
+      void run(async () => setDisplay(await api.setDisplaySettings(value as WindowMode)), 'Window size saved.', { refresh: false })
+    }}>
+      <SelectTrigger aria-labelledby="window-size-label"><SelectValue placeholder="Loading window sizes…" /></SelectTrigger>
+      <SelectContent>{display?.options.map(mode =>
+        <SelectItem key={mode} value={mode}>{windowModeLabel(mode)}</SelectItem>)}</SelectContent>
+    </Select>
+    {error && <p className="settings-error" role="alert">{error}</p>}
+    {display?.options.includes('fit') && <p className="subtle">Fit to screen uses the available work area on smaller displays.</p>}
   </div>
 }
 
@@ -157,37 +110,42 @@ function DeveloperSettings({ state, api, run, busy }: PageProps) {
 }
 
 function ClockForm({ state, api, run, busy }: PageProps) {
-  const [value, setValue] = useState(() => attendanceClock(new Date(Date.now() + (state.clock.offsetMs ?? 0))))
+  const [initial] = useState(() => attendanceClock(new Date(Date.now() + (state.clock.offsetMs ?? 0))))
   const [cleanup, setCleanup] = useState<'reset' | 'disable' | null>(null)
 
-  async function reset() {
-    await run(api.resetClock, 'Developer Mode disabled. Test attendance was cleared and the real clock was restored.')
-    setCleanup(null)
+  const cleanupTrigger = useRef<HTMLElement | null>(null)
+  async function reset(password: string) {
+    let failure: unknown
+    const saved = await run(async () => {
+      try { await api.resetClock(password) } catch (error) { failure = error; throw error }
+    }, 'Developer Mode disabled. Test attendance was cleared and a recovery backup was saved.', { refresh: false })
+    if (failure) throw failure
+    if (saved) setCleanup(null)
   }
 
   return <form className="settings-form" onSubmit={event => {
     event.preventDefault()
-    const time = value.time.length === 5 ? `${value.time}:00` : value.time
-    void run(() => api.applyClock({ date: value.date, time }), 'Simulated clock applied.')
+    const fields = new FormData(event.currentTarget)
+    const date = String(fields.get('date') ?? '')
+    const time = String(fields.get('time') ?? '')
+    if (date && time && !busy) void run(() => api.applyClock({ date, time }), 'Simulated clock applied.')
   }}>
     <p className="subtle">Time runs from the selected date and time in Asia/Manila. Attendance scanned while the simulation is active is saved as test data.</p>
     <div className="settings-fields">
-      <SettingField label="Simulated date" type="date" min="0001-01-01" max="9999-12-31" required disabled={busy} value={value.date}
-        onChange={event => setValue({ ...value, date: event.target.value })} />
-      <SettingField label="Simulated time" type="time" step={1} required disabled={busy} value={value.time}
-        onChange={event => setValue({ ...value, time: event.target.value })} />
+      <SettingField label="Simulated date" name="date" type="date" min="0001-01-01" max="9999-12-31" required disabled={busy} defaultValue={initial.date} />
+      <TimePicker label="Simulated time" name="time" defaultValue={initial.time} disabled={busy} showSeconds />
     </div>
     <div className="settings-actions">
       <Button type="submit" disabled={busy}>{busy ? 'Please wait…' : 'Apply simulated time'}</Button>
-      <Button variant="outline" disabled={busy} onClick={() => setCleanup('reset')}>
+      <Button variant="outline" disabled={busy} onClick={event => { cleanupTrigger.current = event.currentTarget; setCleanup('reset') }}>
         Reset to Current Time
       </Button>
-      <Button variant="outline" disabled={busy} onClick={() => setCleanup('disable')}>Disable Developer Mode</Button>
+      <Button variant="outline" disabled={busy} onClick={event => { cleanupTrigger.current = event.currentTarget; setCleanup('disable') }}>Disable Developer Mode</Button>
     </div>
-    {cleanup && <Confirmation title={cleanup === 'reset' ? 'Reset to current time?' : 'Disable Developer Mode?'}
-      action="Delete test attendance" busy={busy} close={() => setCleanup(null)} confirm={() => void reset()}>
-      This permanently deletes all Developer Mode attendance records, disables Developer Mode, and restores the real application clock.
-    </Confirmation>}
+    {cleanup && <DatabaseConfirmation title={cleanup === 'reset' ? 'Reset to current time?' : 'Disable Developer Mode?'}
+      description="This clears Developer Mode attendance and calendar events, disables Developer Mode, and restores the real clock. A recovery backup is required."
+      action="Delete test attendance" busy={busy} close={() => setCleanup(null)} confirm={reset}
+      restoreFocus={() => cleanupTrigger.current?.focus()} />}
   </form>
 }
 
