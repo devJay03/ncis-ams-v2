@@ -1,9 +1,11 @@
 import type { ScheduleInput, ScheduleRow } from './schedule'
 import type { AttendeeInput, AttendeeRow, AttendeeSaveResult, AttendeeStatus, AttendeeType, Registration } from './attendee'
-import type { BackupRestoreResult, BackupSelection, ClockInput, ClockState, DatabaseConfirmation, DatabaseManagement, DisplaySettings, PasswordChange, WindowMode } from './settings'
-import type { OjtIssuance, OjtVerification, OjtWeek, OjtWeeklyReport } from './ojt-weekly'
-import type { CutoffFilter, CutoffPeriod, CutoffReport } from './cutoff-report'
+import type { BackupRestoreResult, BackupSelection, ClockInput, ClockState, DatabaseConfirmation, DatabaseManagement, DisplaySettings,
+  PasswordChange, ReportGenerationSettings, WindowMode } from './settings'
+import type { OjtIssuance, OjtWeek, OjtWeeklyReport } from './ojt-weekly'
+import type { CutoffFilter, CutoffIssuance, CutoffPeriod, CutoffReport, ReportVerification } from './cutoff-report'
 import type { AttendanceExcuse, CalendarEvent, CalendarEventInput } from './calendar-event'
+import type { AuditEntry, AuditPage, AuditQuery } from './audit'
 
 export type TimeInRemark = 'On Time' | 'Late'
 export type TimeOutRemark = 'Undertime' | 'On Time' | 'Overtime'
@@ -89,6 +91,12 @@ export type LoginInput = { username: string; password: string; remember: boolean
 export type SessionStatus = { authenticated: boolean; remembered: boolean }
 
 export type AttendanceApi = {
+  listAuditLogs(input: AuditQuery): Promise<AuditPage>
+  getAuditLog(code: string): Promise<AuditEntry | null>
+  resetSystemLogs(input: DatabaseConfirmation): Promise<void>
+  onAuditLogsReset(callback: () => void): () => void
+  getTheme(): Promise<'dark' | 'light' | undefined>
+  setTheme(input: { theme: 'dark' | 'light'; previous: 'dark' | 'light' }): Promise<void>
   checkSession(): Promise<SessionStatus>
   login(input: LoginInput): Promise<SessionStatus>
   logout(): Promise<void>
@@ -110,6 +118,8 @@ export type AttendanceApi = {
   resetDatabase(input: DatabaseConfirmation & { kind: 'attendance' | 'database' }): Promise<void>
   getDisplaySettings(): Promise<DisplaySettings>
   setDisplaySettings(mode: WindowMode): Promise<DisplaySettings>
+  getReportGenerationSettings(): Promise<ReportGenerationSettings>
+  setReportGenerationSettings(settings: ReportGenerationSettings): Promise<ReportGenerationSettings>
   snapshot(): Promise<Snapshot>
   saveAttendee(input: AttendeeInput): Promise<AttendeeSaveResult>
   setAttendeeStatus(input: { ids: number[]; status: AttendeeStatus }): Promise<void>
@@ -132,8 +142,8 @@ export type AttendanceApi = {
   downloadOjtWeeklyReport(from: string): Promise<OjtIssuance | null>
   cutoffReportPeriods(): Promise<CutoffPeriod[]>
   cutoffAttendanceReport(input: { filter: CutoffFilter; from: string }): Promise<CutoffReport>
-  downloadCutoffAttendanceReport(input: { filter: CutoffFilter; from: string }): Promise<boolean>
-  verifyOjtReport(reference: string): Promise<OjtVerification | null>
+  downloadCutoffAttendanceReport(input: { filter: CutoffFilter; from: string }): Promise<CutoffIssuance | null>
+  verifyOjtReport(reference: string): Promise<ReportVerification | null>
   viewIssuedOjtPdf(reference: string): Promise<void>
   downloadIssuedOjtPdf(reference: string): Promise<boolean>
   onChange(callback: () => void): () => void

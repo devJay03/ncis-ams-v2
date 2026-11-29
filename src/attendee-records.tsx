@@ -1,22 +1,25 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import { ArrowLeft, ClipboardList, Filter, RotateCcw } from 'lucide-react'
 import type { AttendanceApi, AttendeeAttendanceRecord } from '../shared/attendance'
 import { calendarDate, formatAttendanceTime } from '../shared/attendance-time'
-import { attendancePage, type AttendanceSort } from '../shared/attendance-table'
+import { attendanceSortKeys } from '../shared/attendance-table'
+import { weekdaySortKey } from '../shared/table-sort'
 import type { AttendeeRow } from '../shared/attendee'
 import { PageBanner } from '@/components/desktop-layout'
 import { EmptyState } from '@/components/empty-state'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { useSortedTablePage } from '@/lib/use-table-pagination'
+import { TableSortHeader } from '@/components/table-sort-header'
+import { TablePageSizeSelect } from '@/components/table-page-size-select'
+import { TablePagination } from '@/components/table-pagination'
 import { Input } from '@/components/ui/input'
 import { errorText } from '@/lib/utils'
-import { AttendancePagination, AttendanceSortHeader, Remarks } from './attendance'
+import { Remarks } from './attendance'
 
 const weekdays = new Intl.DateTimeFormat('en-PH', { timeZone: 'UTC', weekday: 'long' })
 const dates = new Intl.DateTimeFormat('en-PH', { timeZone: 'UTC', dateStyle: 'medium' })
 const noDates = { from: '', to: '' }
-const pageSize = 15
-type SortField = 'dateLogged' | 'timeIn' | 'timeOut'
 
 export function AttendeeRecords({ api, attendee, schedule, goBack }: {
   api: AttendanceApi; attendee: AttendeeRow; schedule: string; goBack: () => void
@@ -28,10 +31,6 @@ export function AttendeeRecords({ api, attendee, schedule, goBack }: {
   const [result, setResult] = useState<{
     filters: typeof noDates; retry: number; rows: AttendeeAttendanceRecord[]; error?: string
   } | null>(null)
-  const [sort, setSort] = useState<{ field: SortField; direction: AttendanceSort['direction'] }>({
-    field: 'dateLogged', direction: 'descending',
-  })
-  const [page, setPage] = useState(0)
   const current = result?.filters === filters && result.retry === retry ? result : null
 
   useEffect(() => {
@@ -51,21 +50,11 @@ export function AttendeeRecords({ api, attendee, schedule, goBack }: {
     return () => { active = false; unsubscribe(); window.clearInterval(timer) }
   }, [api, attendee.id, filters, retry])
 
-  const rows = useMemo(() => (current?.rows ?? []).slice().sort((left, right) => {
-    const a = left[sort.field]
-    const b = right[sort.field]
-    if (a === null || b === null) return Number(a === null) - Number(b === null)
-    return sort.direction === 'ascending' ? a.localeCompare(b) : b.localeCompare(a)
-  }), [current, sort])
-  const selection = attendancePage(rows, page, pageSize)
-
-  function sortHeader(field: SortField, label: string) {
-    const direction = sort.field === field ? sort.direction : undefined
-    return <AttendanceSortHeader label={label} direction={direction} onSort={() => {
-      setSort({ field, direction: direction === 'ascending' ? 'descending' : 'ascending' })
-      setPage(0)
-    }} />
-  }
+  const { rows: pageRows, sizeSelect, resetPage, pagination, sortHeader } = useSortedTablePage(current?.rows ?? [], {
+    ...attendanceSortKeys,
+    dateLogged: row => row.dateLogged,
+    day: row => weekdaySortKey(row.dateLogged),
+  }, { field: 'dateLogged', direction: 'descending' })
 
   function apply(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -76,14 +65,14 @@ export function AttendeeRecords({ api, attendee, schedule, goBack }: {
     }
     setRangeError(false)
     setFilters(draft)
-    setPage(0)
+    resetPage()
   }
 
   function reset() {
     setDraft(noDates)
     setFilters(noDates)
     setRangeError(false)
-    setPage(0)
+    resetPage()
   }
 
   return <>
@@ -99,7 +88,8 @@ export function AttendeeRecords({ api, attendee, schedule, goBack }: {
       </dl>
     </Card>
     <Card className="attendance-history">
-      <form className="weekly-filters" onSubmit={apply}>
+      <form className="weekly-filters paged-table-toolbar" onSubmit={apply}>
+        <TablePageSizeSelect {...sizeSelect} />
         <div>
           <label className="form-label" htmlFor="history-from">From Date</label>
           <Input id="history-from" type="date" min="0001-01-01" max="9999-12-31" value={draft.from}
@@ -120,14 +110,14 @@ export function AttendeeRecords({ api, attendee, schedule, goBack }: {
       <div className="attendance-table-viewport" role="region" aria-label="Attendee attendance records" tabIndex={0}>
         <table className="attendance-table attendance-history-table attendance-striped">
           <thead><tr>
-            {sortHeader('dateLogged', 'Date')}
-            <th scope="col">Day</th>
-            {sortHeader('timeIn', 'Time In')}
-            {sortHeader('timeOut', 'Time Out')}
-            <th scope="col">Remarks</th>
+            <TableSortHeader {...sortHeader('dateLogged', 'Date')} />
+            <TableSortHeader {...sortHeader('day', 'Day')} />
+            <TableSortHeader {...sortHeader('timeIn', 'Time In')} />
+            <TableSortHeader {...sortHeader('timeOut', 'Time Out')} />
+            <TableSortHeader {...sortHeader('remarks', 'Remarks')} />
           </tr></thead>
           <tbody>
-            {selection.rows.map(row => {
+            {pageRows.map(row => {
               const date = calendarDate(row.dateLogged)
               const fallback = row.remark && row.remark !== 'Awaiting attendance' ? '—' : 'Pending'
               return <tr key={`${row.dateLogged}/${row.id}`}>
@@ -138,7 +128,7 @@ export function AttendeeRecords({ api, attendee, schedule, goBack }: {
                 <td><Remarks row={row} /></td>
               </tr>
             })}
-            {!selection.rows.length && <tr><td colSpan={5}>
+            {!pageRows.length && <tr><td colSpan={5}>
               {!current ? <p role="status" className="subtle">Loading attendance records…</p> :
                 current.error ? <div className="history-load-error">
                   <p role="alert" className="inline-error">{current.error}</p>
@@ -149,7 +139,7 @@ export function AttendeeRecords({ api, attendee, schedule, goBack }: {
           </tbody>
         </table>
       </div>
-      <AttendancePagination selection={selection} total={rows.length} size={pageSize} onPage={setPage} />
+      {current && !current.error && <TablePagination {...pagination} label="records" singular="record" />}
     </Card>
   </>
 }

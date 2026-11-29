@@ -1,16 +1,36 @@
 import { shiftDate } from './attendance-time'
-import type { OjtDay, OjtSheet, OjtWeek } from './ojt-weekly'
+import type { OjtDay, OjtIssuance, OjtSheet, OjtVerification, OjtWeek } from './ojt-weekly'
 
+export const cutoffReportType = 'Faculty & Staff Cutoff Attendance Report'
 export const cutoffAttendeeTypes = ['Faculty', 'Staff'] as const
 export const cutoffFilters = ['All', ...cutoffAttendeeTypes] as const
 export type CutoffAttendeeType = typeof cutoffAttendeeTypes[number]
 export type CutoffFilter = typeof cutoffFilters[number]
-export type CutoffPeriod = { from: string; to: string; status: OjtWeek['status'] }
+export type CutoffPeriod = OjtWeek
+export { reportDates as cutoffDates } from './ojt-weekly'
 export type CutoffDay = OjtDay & { attendeeType: CutoffAttendeeType }
 export type CutoffReport = {
   period: CutoffPeriod
   sheets: (Omit<OjtSheet, 'days'> & { days: CutoffDay[] })[]
   rows: (Omit<OjtSheet, 'days'> & CutoffDay)[]
+}
+export type CutoffSnapshot = {
+  period: CutoffPeriod
+  filter: CutoffFilter
+  sheets: (CutoffReport['sheets'][number] & {
+    lateMilliseconds: number
+    undertimeMilliseconds: number
+    absences: number
+  })[]
+}
+export type CutoffIssuance = Omit<OjtIssuance, 'ojtCount'> & {
+  filter: CutoffFilter
+  attendeeCount: number
+}
+export type ReportVerification = OjtVerification | (CutoffIssuance & Pick<OjtVerification, 'pdfStatus'>)
+
+export function cutoffPdfFilename({ from, to, filter }: Pick<CutoffIssuance, 'from' | 'to' | 'filter'>) {
+  return `${filter === 'All' ? 'Faculty_Staff' : filter}_Cutoff_${from}_to_${to}.pdf`
 }
 
 function cutoffContaining(date: string, today: string): CutoffPeriod {
@@ -26,6 +46,11 @@ function cutoffContaining(date: string, today: string): CutoffPeriod {
   return { from: `${fromMonth}-26`, to, status: today > to ? 'Completed' : 'Ongoing' }
 }
 
+export function isCutoffRange(from: string, to: string) {
+  const period = cutoffContaining(from, to)
+  return from === period.from && to === period.to
+}
+
 export function cutoffPeriods(firstAttendance: string | null, today: string): CutoffPeriod[] {
   const current = cutoffContaining(today, today)
   const first = firstAttendance && firstAttendance <= today ? cutoffContaining(firstAttendance, today).from : current.from
@@ -35,14 +60,4 @@ export function cutoffPeriods(firstAttendance: string | null, today: string): Cu
     if (period.from === first) break
   }
   return periods
-}
-
-export function cutoffDates({ from, to }: Pick<CutoffPeriod, 'from' | 'to'>) {
-  const dates: string[] = []
-  for (let date = from; date <= to; date = shiftDate(date, 1)) dates.push(date)
-  return dates
-}
-
-export function sortCutoffs(periods: readonly CutoffPeriod[], field: 'from' | 'to', direction: 'ascending' | 'descending') {
-  return [...periods].sort((a, b) => direction === 'ascending' ? a[field].localeCompare(b[field]) : b[field].localeCompare(a[field]))
 }

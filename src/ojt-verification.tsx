@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { Download, Eye, Search } from 'lucide-react'
 import type { AttendanceApi } from '../shared/attendance'
-import { generationLabel, ojtReportType, reportDateLabel, type OjtVerification } from '../shared/ojt-weekly'
+import { cutoffReportType, type ReportVerification } from '../shared/cutoff-report'
+import { generationLabel, ojtReportType, reportDateLabel } from '../shared/ojt-weekly'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { errorText } from '@/lib/utils'
@@ -10,7 +11,7 @@ export function OjtVerificationDialog({ api, onClose }: { api: AttendanceApi; on
   const dialog = useRef<HTMLDialogElement>(null)
   const referenceInput = useRef<HTMLInputElement>(null)
   const [reference, setReference] = useState('')
-  const [result, setResult] = useState<OjtVerification | null>(null)
+  const [result, setResult] = useState<ReportVerification | null>(null)
   const [feedback, setFeedback] = useState('')
   const [error, setError] = useState('')
   const [pending, setPending] = useState<'search' | 'view' | 'download' | null>(null)
@@ -78,8 +79,10 @@ export function OjtVerificationDialog({ api, onClose }: { api: AttendanceApi; on
         <dt>Reference code</dt><dd><strong>{result.referenceCode}</strong></dd>
         <dt>Generated at</dt><dd><time dateTime={result.generatedAt}>{generationLabel(result.generatedAt)}</time> (Manila)</dd>
         <dt>Reporting period</dt><dd>{reportDateLabel(result.from)} to {reportDateLabel(result.to)}</dd>
-        <dt>Report type</dt><dd>{ojtReportType}</dd>
-        <dt>OJT count</dt><dd>{result.ojtCount}</dd>
+        <dt>Report type</dt><dd>{'filter' in result ? cutoffReportType : ojtReportType}</dd>
+        {'filter' in result
+          ? <><dt>Attendee type</dt><dd>{result.filter}</dd><dt>Attendee count</dt><dd>{result.attendeeCount}</dd></>
+          : <><dt>OJT count</dt><dd>{result.ojtCount}</dd></>}
       </dl>
       {result.pdfStatus !== 'ready' && <p className="inline-error" role="alert">{result.pdfStatus === 'missing'
         ? 'The original PDF is missing from this issued report.' : 'The stored PDF failed its integrity check.'}</p>}

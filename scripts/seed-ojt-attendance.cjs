@@ -5,12 +5,13 @@ const Database = require('better-sqlite3')
 const { AttendanceDatabase } = require('../dist-electron/electron/database')
 const { expectedTimes } = require('../dist-electron/electron/schedule')
 const { schemaVersion } = require('../dist-electron/electron/schema')
-const { shiftDate, weekDates } = require('../dist-electron/shared/ojt-weekly')
+const { shiftDate } = require('../dist-electron/shared/attendance-time')
+const { weekDates } = require('../dist-electron/shared/ojt-weekly')
 
 const root = join(realpathSync(join(__dirname, '..')), 'build', 'ojt-attendance-test')
 const manifestKey = 'ncis.dev.seed.ojt-oct-nov-2026.v1'
 const mondays = Array.from({ length: 8 }, (_, week) => shiftDate('2026-10-05', week * 7))
-const dates = mondays.flatMap(weekDates)
+const dates = mondays.flatMap(monday => weekDates(monday))
 const startDate = dates[0]
 const endDate = dates.at(-1)
 const reportNow = new Date('2026-11-28T12:00:00+08:00')

@@ -68,14 +68,15 @@ async function verify(filename, pdfDirectory) {
       const referenceCode = newOjtReference()
       const generatedAt = reportNow.toISOString()
       const { pdf, templateVersion } = await printOjtWeeklyReport(snapshot, { referenceCode, generatedAt })
-      const pages = (await PDFDocument.load(pdf)).getPageCount()
-      assert.ok(pages > 20, 'The PDF includes the individual forms and the attendance summary.')
+      const pages = (await PDFDocument.load(pdf)).getPages()
+      assert.equal(pages.length, snapshot.sheets.length, 'The PDF has exactly one page per OJT.')
+      assert.ok(pages.every(page => page.getHeight() > page.getWidth()), 'Every attendance page is portrait.')
       const issuance = reportDb.issuedOjtReports.save(referenceCode, generatedAt, snapshot, templateVersion, pdf)
       assert.ok(issuance)
       assert.deepEqual(reportDb.issuedOjtReports.verify(referenceCode.toLowerCase()), { ...issuance, pdfStatus: 'ready' })
       assert.deepEqual(reportDb.issuedOjtReports.original(referenceCode).pdf, Buffer.from(pdf))
       if (pdfDirectory) await writeFile(join(pdfDirectory, ojtPdfFilename(snapshot.week)), pdf, { flag: 'wx' })
-      console.log(JSON.stringify({ from, to: snapshot.week.to, totals, pages, referenceCode, pdfStatus: 'ready' }))
+      console.log(JSON.stringify({ from, to: snapshot.week.to, totals, pages: pages.length, referenceCode, pdfStatus: 'ready' }))
     }
   } finally {
     reportDb.close()

@@ -42,6 +42,14 @@ export function attendanceExcuse(events: CalendarEvent[], date: string, start: s
 
 type Adjustment = NonNullable<ReturnType<typeof attendanceExcuse>>
 
+export function requiredBefore(required: Adjustment['required'], time: number) {
+  return required.reduce((total, period) => total + Math.max(0, Math.min(time, period.to) - period.from), 0)
+}
+
+export function requiredAfter(required: Adjustment['required'], time: number) {
+  return required.reduce((total, period) => total + Math.max(0, period.to - Math.max(time, period.from)), 0)
+}
+
 export function excusedRemark({ excuse }: Adjustment) {
   return (excuse.events.find(event => event.startTime === null) ?? excuse.events[0]).type
 }
@@ -57,8 +65,7 @@ export function adjustedRemarks(adjustment: Adjustment, timeIn: string | null, t
   const last = adjustment.required.at(-1)
   if (!last) return { timeInRemark: null, timeOutRemark: null }
   const arrived = timeIn ? millisecondsOfDay(timeIn) + inMilliseconds : 0
-  const missed = adjustment.required.reduce((total, period) =>
-    total + Math.max(0, Math.min(arrived, period.to) - period.from), 0)
+  const missed = requiredBefore(adjustment.required, arrived)
   return {
     timeInRemark: timeIn ? (missed > 15 * 60_000 ? 'Late' : 'On Time') as 'Late' | 'On Time' : null,
     timeOutRemark: timeOut ? millisecondsOfDay(timeOut) + outMilliseconds < last.to ? 'Undertime' as const :

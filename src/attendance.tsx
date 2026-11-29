@@ -1,14 +1,17 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ArrowDown, ArrowUp, ArrowUpDown, ChevronLeft, ChevronRight, CircleAlert, CircleCheck, ClipboardList, LayoutDashboard, Nfc, RotateCw, Search, TriangleAlert } from 'lucide-react'
-import type { AttendeeAttendanceRecord, DailyAttendance, ScanResult, Snapshot } from '../shared/attendance'
+import { Search } from 'lucide-react'
+import type { AttendeeAttendanceRecord, DailyAttendance, ReaderStatus, ScanResult, Snapshot } from '../shared/attendance'
 import { attendanceClock, attendanceTimeZone, formatAttendanceTime } from '../shared/attendance-time'
 import { excuseLabel } from '../shared/calendar-event'
 import { renderedHours } from '../shared/ojt-weekly'
-import { attendancePage, attendancePageSize, filterAndSortAttendance, type AttendanceSort } from '../shared/attendance-table'
-import { EmptyState } from '@/components/empty-state'
+import { attendanceRemark, compareAttendanceIds, filterAttendance, liveAttendanceSortKeys } from '../shared/attendance-table'
 import { ScrollControls } from '@/components/scroll-controls'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { useSortedTablePage } from '@/lib/use-table-pagination'
+import { TableSortHeader } from '@/components/table-sort-header'
+import { TablePageSizeSelect } from '@/components/table-page-size-select'
+import { TablePagination } from '@/components/table-pagination'
 import { Input } from '@/components/ui/input'
 import { DeveloperClock, useApplicationTime } from '@/components/developer-clock'
 
@@ -19,172 +22,164 @@ function AttendanceClock({ offsetMs }: { offsetMs: number | null }) {
   const now = useApplicationTime(offsetMs)
   return <Card className="attendance-side-card attendance-clock">
     <h2>Date and Time</h2>
-    <time className="subtle" dateTime={attendanceClock(now).date}>{stationDate.format(now)}</time>
+    <time dateTime={attendanceClock(now).date}>{stationDate.format(now)}</time>
     <time className="attendance-clock-time" dateTime={now.toISOString()}>{formatAttendanceTime(now, { seconds: true })}</time>
   </Card>
 }
 
 type ReaderControls = { retrying: boolean; retry: () => void }
 
-const alertIcons = { success: CircleCheck, error: CircleAlert, warning: TriangleAlert, idle: Nfc }
+const scannerPresentation = {
+  checking: { status: 'Checking scanner…', tone: 'warning' },
+  missing: { status: 'Scanner disconnected', tone: 'error' },
+  unavailable: { status: 'Scanner unavailable', tone: 'error' },
+  ready: { status: 'Ready to scan', tone: 'success' },
+} satisfies Record<ReaderStatus['state'], { status: string; tone: string }>
 
-function scanTone(scan: ScanResult | null): keyof typeof alertIcons {
-  if (!scan) return 'idle'
+function ScannerStatus({ reader, retrying, retry }: ReaderControls & { reader: ReaderStatus }) {
+  const { status, tone } = scannerPresentation[retrying ? 'checking' : reader.state]
+  const canRetry = retrying || reader.state === 'missing' || reader.state === 'unavailable'
+  const readerNames = reader.names.join(', ')
+
+  return <Card className="attendance-side-card attendance-status-card" data-tone={tone}>
+    <h2>Card / Scanner Status</h2>
+    <div className="attendance-status-copy" role="status">
+      <strong>{status}</strong>
+      {readerNames && <p>{readerNames}</p>}
+      {!retrying && reader.error && <p>{reader.error}</p>}
+    </div>
+    {canRetry && <Button variant="outline" className="attendance-scanner-retry" disabled={retrying} onClick={retry}>
+      Retry scanner connection
+    </Button>}
+  </Card>
+}
+
+function scanTone(scan: ScanResult) {
   if (scan.kind === 'recorded') return 'success'
   if (scan.kind === 'error' || scan.kind === 'unregistered' || scan.severity === 'error') return 'error'
   return 'warning'
 }
 
-function AttendanceAlert({ tone, message, detail }: {
-  tone: keyof typeof alertIcons; message: string; detail?: string
-}) {
-  const Icon = alertIcons[tone]
-  return <div className={`attendance-alert attendance-alert-${tone}`} role="status">
-    <Icon size={18} aria-hidden />
-    <div><strong>{message}</strong>{detail && <p>{detail}</p>}</div>
-  </div>
-}
+const attendanceToastDurationMs = 5000
 
-function AttendanceAlerts({ reader, scan, holidayNames, retrying, retry }: ReaderControls & {
-  reader: Snapshot['reader']; scan: ScanResult | null; holidayNames: string[]
+function AttendanceToast({ scan, holidayNames }: {
+  scan: ScanResult | null; holidayNames: string[]
 }) {
-  const scannerError = reader.state === 'missing' ? 'Scanner disconnected'
-    : reader.state === 'unavailable' ? 'Scanner unavailable' : null
-  const result = reader.state === 'ready' ? scan : null
-  return <Card className="attendance-side-card attendance-alerts">
-    <h2>Attendance Alerts</h2>
-    <AttendanceAlert tone={scannerError ? 'error' : scanTone(result)}
-      message={scannerError ?? result?.message ?? 'Waiting for scan'}
-      detail={scannerError ? reader.error ?? undefined : result?.name} />
-    {scannerError && <Button variant="outline" className="attendance-alert-retry" disabled={retrying} onClick={retry}>
-      <RotateCw aria-hidden /> {retrying ? 'Checking scanner…' : 'Retry scanner connection'}
-    </Button>}
-    {result?.kind === 'recorded' && holidayNames.length > 0 &&
-      <AttendanceAlert tone="warning" message="Holiday attendance is excused for the covered hours." detail={holidayNames.join(', ')} />}
-  </Card>
+  const lastScanKey = useRef<string>(null)
+  const [toast, setToast] = useState<{ scan: ScanResult; holidayNames: string[] } | null>(null)
+
+  useEffect(() => {
+    if (!scan) return
+    // Snapshot refreshes can deliver the same scan again, including after dismissal.
+    const key = JSON.stringify([scan.tappedAt, scan.uid, scan.kind, scan.message, scan.attendanceId])
+    if (lastScanKey.current === key) return
+    lastScanKey.current = key
+    setToast({ scan, holidayNames })
+  }, [scan, holidayNames])
+
+  useEffect(() => {
+    if (!toast) return
+    const timer = window.setTimeout(() => setToast(null), attendanceToastDurationMs)
+    return () => window.clearTimeout(timer)
+  }, [toast])
+
+  return <div className="attendance-toast" data-tone={toast ? scanTone(toast.scan) : undefined}>
+    <div className="attendance-toast-copy" role="status" aria-atomic="true">
+      {toast && <>
+        <strong>{toast.scan.message}</strong>
+        {toast.scan.name && <p>{toast.scan.name}</p>}
+        {toast.holidayNames.length > 0 && <p className="attendance-toast-detail">
+          Holiday attendance is excused for the covered hours. {toast.holidayNames.join(', ')}
+        </p>}
+      </>}
+    </div>
+    {toast && <Button variant="ghost" className="attendance-toast-dismiss" aria-label="Dismiss attendance notification"
+      onClick={() => setToast(null)}>×</Button>}
+  </div>
 }
 
 export function Remarks({ row, unavailable = 'Unavailable' }: {
   row: Omit<AttendeeAttendanceRecord, 'id' | 'dateLogged'>
   unavailable?: string
 }) {
-  const remark = row.remark ?? [
-    row.timeInRemark ?? (row.timeIn ? unavailable : 'Pending time in'),
-    row.timeOut ? row.timeOutRemark ?? unavailable : 'Pending time out',
-  ].join(' / ')
+  const remark = attendanceRemark(row, unavailable)
   return <><span title={row.timeOutRemark === 'Overtime' ? `${remark} (time-based overtime remark only)` : remark}>{remark}</span>
     {row.excuse && <small className="event-remark subtle">{excuseLabel(row.excuse)} · {renderedHours(row.excuse.requiredSeconds)} required</small>}</>
 }
 
+function latestRemarkTone(row: DailyAttendance | undefined) {
+  if (!row) return undefined
+  if (row.remark === 'Absent') return 'error'
+  if (row.timeInRemark === 'Late' || row.timeOutRemark === 'Undertime') return 'warning'
+  if (row.timeInRemark === 'On Time' || row.timeOutRemark === 'On Time' ||
+    row.timeOutRemark === 'Overtime' || row.excuse?.requiredSeconds === 0) return 'success'
+}
+
 function LatestAttendee({ row }: { row: DailyAttendance | undefined }) {
-  return <Card className="attendance-side-card">
+  const details = useRef<HTMLDivElement>(null)
+  const attendeeId = row?.id
+  useLayoutEffect(() => {
+    if (details.current) details.current.scrollTop = 0
+  }, [attendeeId])
+
+  return <Card className="attendance-side-card attendance-latest">
     <h2>Latest scanned attendee</h2>
-    <dl className="attendance-details attendance-latest-details">
-      <div><dt>ID number</dt><dd title={row?.number}>{row?.number ?? 'N/A'}</dd></div>
-      <div><dt>Full name</dt><dd title={row?.name}>{row?.name ?? 'N/A'}</dd></div>
-      <div><dt>Type</dt><dd>{row?.attendeeType ?? 'N/A'}</dd></div>
-      <div><dt>Assigned schedule</dt><dd title={row?.scheduleTitle ?? undefined}>{row?.scheduleTitle ?? 'N/A'}</dd></div>
-      <div><dt>Scheduled in</dt><dd>{formatAttendanceTime(row?.scheduledIn)}</dd></div>
-      <div><dt>Scheduled out</dt><dd>{formatAttendanceTime(row?.scheduledOut)}</dd></div>
-      <div><dt>Actual in</dt><dd>{formatAttendanceTime(row?.timeIn, { fallback: row ? 'Pending' : 'N/A' })}</dd></div>
-      <div><dt>Actual out</dt><dd>{formatAttendanceTime(row?.timeOut, { fallback: row ? 'Pending' : 'N/A' })}</dd></div>
-      <div className="attendance-detail-wide"><dt>Remarks</dt><dd>{row ? <Remarks row={row} unavailable="N/A" /> : 'N/A'}</dd></div>
-    </dl>
+    <div className="attendance-latest-body" ref={details}>
+      <dl className="attendance-latest-identity">
+        <div><dt>ID number</dt><dd>{row?.number ?? 'N/A'}</dd></div>
+        <div><dt>Type</dt><dd>{row?.attendeeType ?? 'N/A'}</dd></div>
+        <div><dt>Full name</dt><dd>{row?.name ?? 'N/A'}</dd></div>
+        <div><dt>Assigned schedule</dt><dd>{row?.scheduleTitle ?? 'N/A'}</dd></div>
+      </dl>
+      <dl className="attendance-latest-times">
+        <div><dt>Scheduled in</dt><dd>{formatAttendanceTime(row?.scheduledIn)}</dd></div>
+        <div><dt>Scheduled out</dt><dd>{formatAttendanceTime(row?.scheduledOut)}</dd></div>
+        <div><dt>Actual in</dt><dd>{formatAttendanceTime(row?.timeIn, { fallback: row ? 'Pending' : 'N/A' })}</dd></div>
+        <div><dt>Actual out</dt><dd>{formatAttendanceTime(row?.timeOut, { fallback: row ? 'Pending' : 'N/A' })}</dd></div>
+      </dl>
+      <dl className="attendance-latest-remarks" data-tone={latestRemarkTone(row)}>
+        <dt>Remarks</dt><dd>{row ? <Remarks row={row} unavailable="N/A" /> : 'N/A'}</dd>
+      </dl>
+    </div>
   </Card>
 }
 
-export function AttendanceSortHeader({ label, direction, onSort }: {
-  label: string; direction?: AttendanceSort['direction']; onSort: () => void
-}) {
-  const Icon = direction === 'ascending' ? ArrowUp : direction === 'descending' ? ArrowDown : ArrowUpDown
-  return <th scope="col" aria-sort={direction}>
-    <Button variant="ghost" className="attendance-sort" onClick={onSort}>{label}<Icon aria-hidden /></Button>
-  </th>
-}
-
-export function AttendancePagination({ selection, total, size, onPage, label = 'Attendance pages' }: {
-  selection: { start: number; page: number; pageCount: number; rows: readonly unknown[] }
-  total: number; size: number; onPage: (page: number) => void; label?: string
-}) {
-  return <nav className="attendance-pagination" aria-label={label}>
-    <p className="subtle" aria-live="polite">
-      {total ? `${selection.start + 1}–${selection.start + selection.rows.length} of ${total}` : '0 results'}
-      {' · '}{size} per page
-    </p>
-    <div className="attendance-page-buttons">
-      <Button variant="secondary" className="icon-button" aria-label="Previous page" disabled={selection.page === 0}
-        onClick={() => onPage(selection.page - 1)}><ChevronLeft aria-hidden /></Button>
-      <span className="subtle">Page {selection.page + 1} of {selection.pageCount}</span>
-      <Button variant="secondary" className="icon-button" aria-label="Next page" disabled={selection.page + 1 >= selection.pageCount}
-        onClick={() => onPage(selection.page + 1)}><ChevronRight aria-hidden /></Button>
-    </div>
-  </nav>
-}
-
-function TodayAttendance({ rows }: { rows: DailyAttendance[] }) {
+function TodayAttendance({ rows, children }: { rows: DailyAttendance[]; children: ReactNode }) {
   const [query, setQuery] = useState('')
-  const [sort, setSort] = useState<AttendanceSort>({ field: 'timeIn', direction: 'descending' })
-  const [pageIndex, setPageIndex] = useState(0)
-  const [size, setSize] = useState(10)
   const viewport = useRef<HTMLDivElement>(null)
-  const header = useRef<HTMLTableSectionElement>(null)
-  const filtered = useMemo(() => filterAndSortAttendance(rows, query, sort), [rows, query, sort])
-  const selection = attendancePage(filtered, pageIndex, size)
-
-  useLayoutEffect(() => {
-    const area = viewport.current
-    const tableHeader = header.current
-    if (!area || !tableHeader) return
-    const measure = () => {
-      const rowHeight = parseFloat(getComputedStyle(area).getPropertyValue('--attendance-row-height'))
-      setSize(attendancePageSize(area.clientHeight - tableHeader.offsetHeight, rowHeight))
-    }
-    const observer = new ResizeObserver(measure)
-    observer.observe(area)
-    observer.observe(tableHeader)
-    measure()
-    return () => observer.disconnect()
-  }, [])
-
-  useLayoutEffect(() => {
-    if (selection.page !== pageIndex) setPageIndex(selection.page)
-  }, [selection.page, pageIndex])
+  const filtered = useMemo(() => filterAttendance(rows, query), [rows, query])
+  const { rows: pageRows, sizeSelect, resetPage, pagination, sortField, sortDirection, sortHeader } =
+    useSortedTablePage(filtered, liveAttendanceSortKeys, { field: 'timeIn', direction: 'descending' },
+      { sortInitial: true, tieBreak: compareAttendanceIds })
 
   useLayoutEffect(() => {
     if (viewport.current) viewport.current.scrollTop = 0
-  }, [selection.page, size, query, sort])
-
-  function sortColumn(field: AttendanceSort['field']) {
-    setSort({ field, direction: sort.field === field && sort.direction === 'ascending' ? 'descending' : 'ascending' })
-    setPageIndex(0)
-  }
-
-  function sortHeader(field: AttendanceSort['field'], label: string) {
-    return <AttendanceSortHeader label={label} direction={sort.field === field ? sort.direction : undefined}
-      onSort={() => sortColumn(field)} />
-  }
+  }, [pagination.page, sizeSelect.value, query, sortField, sortDirection])
 
   return <Card className="attendance-feed" aria-labelledby="today-attendance">
-    <div className="table-toolbar attendance-toolbar">
+    <div className="table-toolbar attendance-toolbar paged-table-toolbar">
       <h2 id="today-attendance">Today’s attendance</h2>
-      <label className="search-box">
-        <Search size={16} aria-hidden />
-        <Input type="search" aria-label="Search by name or ID number" placeholder="Search name or ID" value={query}
-          onChange={event => { setQuery(event.target.value); setPageIndex(0) }} />
-      </label>
+      <div className="directory-filters">
+        <TablePageSizeSelect {...sizeSelect} />
+        <label className="search-box">
+          <Search size={16} aria-hidden />
+          <Input type="search" aria-label="Search by name or ID number" placeholder="Search name or ID" value={query}
+            onChange={event => { setQuery(event.target.value); resetPage() }} />
+        </label>
+      </div>
     </div>
     <div className="attendance-table-viewport" ref={viewport} tabIndex={0} role="region" aria-label="Today’s attendance table">
       <table className="attendance-table attendance-live-table attendance-striped">
-        <thead ref={header}><tr>
-          <th scope="col">ID number</th>
-          {sortHeader('name', 'Name')}
-          <th scope="col">Type</th>
-          {sortHeader('timeIn', 'Time in')}
-          {sortHeader('timeOut', 'Time out')}
-          <th scope="col">Remarks</th>
+        <thead><tr>
+          <TableSortHeader {...sortHeader('number', 'ID number')} />
+          <TableSortHeader {...sortHeader('name', 'Name')} />
+          <TableSortHeader {...sortHeader('type', 'Type')} />
+          <TableSortHeader {...sortHeader('timeIn', 'Time in')} />
+          <TableSortHeader {...sortHeader('timeOut', 'Time out')} />
+          <TableSortHeader {...sortHeader('remarks', 'Remarks')} />
         </tr></thead>
         <tbody>
-          {selection.rows.map(row => <tr key={row.id}>
+          {pageRows.map(row => <tr key={row.id}>
             <td title={row.number}>{row.number}</td>
             <td title={row.name}>{row.name}</td>
             <td>{row.attendeeType ?? '—'}</td>
@@ -192,15 +187,17 @@ function TodayAttendance({ rows }: { rows: DailyAttendance[] }) {
             <td>{formatAttendanceTime(row.timeOut, { fallback: row.remark && row.remark !== 'Awaiting attendance' ? '—' : 'Pending' })}</td>
             <td><Remarks row={row} /></td>
           </tr>)}
-          {!selection.rows.length && <tr><td colSpan={6}>
-            <EmptyState icon={<ClipboardList size={22} aria-hidden />}
-              title={query.trim() ? 'No matching attendance' : 'No attendance recorded today'}
-              description={query.trim() ? 'Try a different name or ID number.' : 'Successful scans will appear here.'} />
+          {!pageRows.length && <tr><td colSpan={6}>
+            <div className="empty-state">
+              <strong>{query.trim() ? 'No matching attendance' : 'No attendance recorded today'}</strong>
+              <p>{query.trim() ? 'Try a different name or ID number.' : 'Successful scans will appear here.'}</p>
+            </div>
           </td></tr>}
         </tbody>
       </table>
     </div>
-    <AttendancePagination selection={selection} total={filtered.length} size={size} onPage={setPageIndex} />
+    <TablePagination {...pagination} label="entries" singular="entry" />
+    {children}
   </Card>
 }
 
@@ -216,7 +213,7 @@ export function AttendanceLayout({ children, notice, goToDashboard, clockOffset 
       <header className="attendance-live-header">
         <h1 ref={heading} tabIndex={-1}>Live attendance</h1>
         {clockOffset !== null && <DeveloperClock offsetMs={clockOffset} />}
-        <Button variant="secondary" onClick={goToDashboard}><LayoutDashboard aria-hidden /> Go to Dashboard</Button>
+        <Button variant="secondary" onClick={goToDashboard}>Go to Dashboard</Button>
       </header>
       {notice}
       {children}
@@ -243,9 +240,11 @@ export function LiveAttendancePage({ state, retrying, retry }: { state: Snapshot
   return <div className="attendance-live-grid">
     <div className="attendance-live-side">
       <AttendanceClock offsetMs={state.clock.offsetMs} />
-      <AttendanceAlerts reader={state.reader} scan={scan} holidayNames={holidays} retrying={retrying} retry={retry} />
+      <ScannerStatus reader={state.reader} retrying={retrying} retry={retry} />
       <LatestAttendee row={latest} />
     </div>
-    <TodayAttendance key={`${state.attendanceDate}/${state.clock.offsetMs !== null}`} rows={state.dailyAttendance} />
+    <TodayAttendance key={`${state.attendanceDate}/${state.clock.offsetMs !== null}`} rows={state.dailyAttendance}>
+      <AttendanceToast scan={scan} holidayNames={holidays} />
+    </TodayAttendance>
   </div>
 }

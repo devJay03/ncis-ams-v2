@@ -7,7 +7,7 @@ const Database = require('better-sqlite3')
 const { PDFDocument } = require('pdf-lib')
 const { AttendanceDatabase } = require('../dist-electron/electron/database')
 const { newOjtReference, sha256 } = require('../dist-electron/electron/issued-ojt-reports')
-const { schema, schemaVersion, schemaV4, schemaV5, issuedReportTriggers } = require('../dist-electron/electron/schema')
+const { schema, schemaVersion, schemaV4, schemaV5, schemaV7, issuedReportTriggers } = require('../dist-electron/electron/schema')
 const { stageSqlBackup } = require('../dist-electron/electron/sql-backup')
 const { referencePattern } = require('../dist-electron/shared/ojt-weekly')
 
@@ -156,4 +156,41 @@ for (const version of [4, 5]) test(`v${version} databases and SQL backups upgrad
   }
   assert.equal(app.snapshot().attendees[0].name, 'Legacy student')
   assert.equal(app.snapshot().attendees[0].status, 'Active')
+})
+
+test('v7 databases and SQL backups preserve existing OJT references and original PDFs', async t => {
+  const folder = mkdtempSync(join(tmpdir(), 'ncis-issuance-v7-'))
+  const filename = join(folder, 'attendance.sqlite3')
+  t.after(() => rmSync(folder, { recursive: true, force: true }))
+  const raw = new Database(filename)
+  raw.exec(schemaV7 + issuedReportTriggers + 'PRAGMA user_version = 7;')
+  const referenceCode = newOjtReference()
+  const original = await createPdf(referenceCode)
+  const snapshot = JSON.stringify({
+    week: { from, to, status: 'Completed' },
+    sheets: [{ attendeeId: 1, name: 'Ana Reyes', number: '001', days: [] }],
+  })
+  raw.prepare(`
+    INSERT INTO issued_reports (reference_code, generated_at, period_from, period_to, ojt_count, snapshot, template_version, pdf_sha256, pdf)
+    VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)
+  `).run(referenceCode, generatedAt, from, to, snapshot, oldTemplate, sha256(original), original)
+  raw.close()
+
+  const app = new AttendanceDatabase(filename)
+  try {
+    assert.deepEqual(app.issuedOjtReports.original(referenceCode).pdf, original)
+    const current = app.exportSqlBackup()
+    const legacy = current.slice(0, current.lastIndexOf('-- SHA256 '))
+      .replace(`schema version ${schemaVersion}`, 'schema version 7')
+      .replace(schema.trim(), schemaV7.trim())
+      .replace(`PRAGMA user_version = ${schemaVersion};`, 'PRAGMA user_version = 7;')
+    const stage = stageSqlBackup(legacy + '-- SHA256 ' + sha256(Buffer.from(legacy)) + '\n')
+    try {
+      assert.deepEqual(stage.prepare('SELECT pdf FROM issued_reports WHERE reference_code = ?').pluck().get(referenceCode), original)
+    } finally {
+      stage.close()
+    }
+  } finally {
+    app.close()
+  }
 })

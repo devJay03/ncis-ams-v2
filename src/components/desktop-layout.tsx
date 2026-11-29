@@ -1,9 +1,10 @@
 import { Fragment, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import {
-  CalendarClock, CalendarDays, ChartNoAxesColumn, ChevronRight, ContactRound, DatabaseBackup, LayoutDashboard,
-  LogOut, Moon, PanelLeftClose, PanelLeftOpen, ScanLine, Settings, Sun, Usb, Users,
+  CalendarClock, CalendarDays, ChartNoAxesColumn, ChevronRight, DatabaseBackup, LayoutDashboard,
+  ListChecks, LogOut, Moon, PanelLeftClose, PanelLeftOpen, ScanLine, Settings, Sun, Usb, Users,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import logo from '@/assets/ncis-ams.png'
 import { ScrollControls } from '@/components/scroll-controls'
 import { attendanceTimeZone } from '../../shared/attendance-time'
 import { isLiveAttendanceHash } from '../../shared/attendance'
@@ -26,6 +27,7 @@ const groups = [
   ] },
   { title: 'System', items: [
     { id: 'backups', title: 'Backups', icon: DatabaseBackup },
+    { id: 'logs', title: 'Logs', icon: ListChecks },
     { id: 'settings', title: 'Settings', icon: Settings },
   ] },
 ] as const
@@ -104,16 +106,17 @@ export function PageBanner({ title, subtitle, action }: { title: string; subtitl
   </div>
 }
 
-export function DesktopLayout({ page, navigate, hasReader, busy, logout, clockOffset, children }: {
+export function DesktopLayout({ page, navigate, hasReader, busy, logout, clockOffset, theme, toggleTheme, children }: {
   page: Page
   navigate: (page: Page) => Promise<boolean>
   hasReader: boolean
   busy: boolean
   logout: () => void
   clockOffset: number | null
+  theme: Theme
+  toggleTheme: () => void
   children: ReactNode
 }) {
-  const [theme, setTheme] = useState(readTheme)
   const [sidebarExpanded, setSidebarExpanded] = useState(() => {
     const saved = localStorage.getItem(sidebarKey)
     return saved === null ? window.matchMedia('(min-width: 761px)').matches : saved === 'expanded'
@@ -180,7 +183,7 @@ export function DesktopLayout({ page, navigate, hasReader, busy, logout, clockOf
     <button className="skip-link" onClick={() => main.current?.focus()}>Skip to content</button>
     <aside id="workspace-sidebar" className="sidebar" hidden={!sidebarExpanded}>
       <div className="brand" onDoubleClick={() => { toggleSidebar(); navigationToggle.current?.focus() }}>
-        <span className="brand-mark"><ContactRound size={22} aria-hidden /></span>
+        <img className="brand-mark" src={logo} alt="" />
         <span className="brand-copy"><strong>NCIS-AMS</strong><small>Attendance Management System</small></span>
       </div>
       {navigation()}
@@ -210,7 +213,7 @@ export function DesktopLayout({ page, navigate, hasReader, busy, logout, clockOf
           <Button variant="outline" className="icon-button theme-toggle"
             aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
             title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-            onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
+            disabled={busy} onClick={toggleTheme}>
             {theme === 'dark' ? <Sun aria-hidden /> : <Moon aria-hidden />}
           </Button>
           <Button disabled={busy} onClick={() => void navigate('attendance')}>

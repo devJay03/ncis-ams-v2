@@ -17,6 +17,7 @@ export const windowPresets = {
 } as const
 export type WindowMode = keyof typeof windowPresets | 'fullscreen' | 'fit'
 export type DisplaySettings = { current: WindowMode; options: WindowMode[] }
+export type ReportGenerationSettings = { ojtStartDate: string | null; cutoffStartDate: string | null }
 
 export type BackupOperation = 'manual' | 'attendance-reset' | 'database-reset' | 'restore' | 'sql-import' | 'developer-reset'
 export type BackupEntry = { filename: string; date: string; size: number; operation: BackupOperation }

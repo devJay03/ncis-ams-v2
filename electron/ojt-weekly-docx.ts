@@ -6,13 +6,49 @@ const footerPart = 'word/footer1.xml'
 const xmlText = (value: string) => value.replace(/[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu, '')
   .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
 
-function replaceText(xml: string, token: string, text: string) {
+export function replaceText(xml: string, token: string, text: string, label = 'OJT') {
   const marker = `>${token}</w:t>`
-  if (!xml.includes(marker)) throw new Error('An expected field is missing from the OJT Word template.')
+  if (!xml.includes(marker)) throw new Error(`An expected field is missing from the ${label} Word template.`)
   return xml.replace(marker, () => `>${xmlText(text)}</w:t>`)
 }
 
-function fitWeekdayColumn(xml: string) {
+const refLabel = /<w:t xml:space="preserve">\s+Reference Code:<\/w:t>/
+const footerParagraphStyle = '<w:pStyle w:val="Footer"/>'
+type ReportIssue = Pick<OjtIssuance, 'generatedAt' | 'referenceCode'>
+
+export function openReportFooter(footer: string | undefined, styles: string | undefined, label: string) {
+  const footerStyle = styles?.match(/<w:style\b[^>]*\bw:styleId="Footer">[\s\S]*?<\/w:style>/)?.[0]
+  const centerTab = footerStyle?.match(/<w:tab w:val="center" w:pos="(\d+)"\/>/)?.[1]
+  const rightTab = footerStyle?.match(/<w:tab w:val="right" w:pos="(\d+)"\/>/)?.[1]
+  if (!footer || !centerTab || !rightTab || !refLabel.test(footer) || !footer.includes(footerParagraphStyle)) {
+    throw new Error(`The ${label} Word template is missing the report footer.`)
+  }
+  return (issue: ReportIssue) => replaceText(footer, 'Generated at date and time', `Generated at ${generationLabel(issue.generatedAt)}`, label)
+    .replace(refLabel, `<w:t>Reference Code: ${xmlText(issue.referenceCode)}</w:t>`)
+    .replace(footerParagraphStyle, `${footerParagraphStyle}<w:tabs><w:tab w:val="clear" w:pos="${centerTab}"/></w:tabs>`)
+}
+
+export function populateAttendanceRow(row: string, day: OjtSheet['days'][number]) {
+  const remarks = day.remarks === 'Outside OJT roster' || day.remarks === 'Outside Faculty & Staff roster'
+    ? 'Unregistered' : day.remarks
+  const fields = [reportDayLabel(day.date), reportDateLabel(day.date), ...reportTimes(day),
+    !remarks || remarks === 'On Time' || remarks === 'Present' ? 'None' : remarks]
+  let index = 0
+  return row.replace(/(<w:t(?:\s[^>]*)?>)[^<]*(<\/w:t>)/g, (_original, open: string, close: string) =>
+    open + xmlText(fields[index++]) + close)
+}
+
+export function trimTrailingParagraphs(tail: string) {
+  let keptBlank = false
+  return tail.replace(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>/g, paragraph => {
+    if (/<w:(?:t|drawing|pict)(?:\s|>)/.test(paragraph)) return paragraph
+    if (keptBlank) return ''
+    keptBlank = true
+    return paragraph
+  })
+}
+
+export function fitWeekdayColumn(xml: string) {
   // Move 10 points from Date to Day so Wednesday stays on one line.
   const positions = { gridCol: 0, tcW: 0 }
   return xml.replace(/(<w:(gridCol|tcW) w:w=")(\d+)(")/g,
@@ -35,14 +71,8 @@ export async function openOjtTemplate(source: Buffer) {
   const rows = [...(table?.[0] ?? '').matchAll(/<w:tr(?:\s[^>]*)?>[\s\S]*?<\/w:tr>/g)]
   const [header, sample] = rows
   const sectionStart = document?.lastIndexOf('<w:sectPr') ?? -1
-  const footerStyle = styles?.match(/<w:style\b[^>]*\bw:styleId="Footer">[\s\S]*?<\/w:style>/)?.[0]
-  const centerTab = footerStyle?.match(/<w:tab w:val="center" w:pos="(\d+)"\/>/)?.[1]
-  const rightTab = footerStyle?.match(/<w:tab w:val="right" w:pos="(\d+)"\/>/)?.[1]
-  const refLabel = /<w:t xml:space="preserve">\s+Reference Code:<\/w:t>/
-  const footerParagraphStyle = '<w:pStyle w:val="Footer"/>'
   if (!document || !table || !header || !sample || sectionStart < tableStart ||
-      !document.includes('>EDP ATTENDANCE</w:t>') || !template.file('word/header1.xml') ||
-      !footer || !centerTab || !rightTab || !refLabel.test(footer) || !footer.includes(footerParagraphStyle)) {
+      !document.includes('>EDP ATTENDANCE</w:t>') || !template.file('word/header1.xml')) {
     throw new Error('The Word template is missing the OJT table, title, letterhead, footer, or page layout.')
   }
 
@@ -56,13 +86,8 @@ export async function openOjtTemplate(source: Buffer) {
   const tail = document.slice(tableStart + table[0].length, sectionStart)
   // Keep the template's end-of-table paragraph and any authored text. Its surplus
   // empty paragraphs would push a full five-row sheet onto another page.
-  let keptBlank = false
-  const endParagraphs = tail.replace(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>/g, paragraph => {
-    if (/<w:(?:t|drawing|pict)(?:\s|>)/.test(paragraph)) return paragraph
-    if (keptBlank) return ''
-    keptBlank = true
-    return paragraph
-  })
+  const endParagraphs = trimTrailingParagraphs(tail)
+  const populateFooter = openReportFooter(footer, styles, 'OJT')
 
   return async (week: OjtWeek, sheet: OjtSheet, issue: Pick<OjtIssuance, 'generatedAt' | 'referenceCode'>) => {
     let before = document.slice(0, tableStart)
@@ -70,17 +95,9 @@ export async function openOjtTemplate(source: Buffer) {
     before = replaceText(before, 'ID Number: ID number', `ID Number: ${sheet.number}`)
     before = replaceText(before, 'Period: November 23, 2026 to November 27, 2026',
       `Period: ${reportDateLabel(week.from)} to ${reportDateLabel(week.to)}`)
-    const attendanceRows = [...sheet.days].sort((left, right) => left.date.localeCompare(right.date)).map(day => {
-      const fields = [reportDayLabel(day.date), reportDateLabel(day.date), ...reportTimes(day),
-        !day.remarks || day.remarks === 'On Time' || day.remarks === 'Present' ? 'None' : day.remarks]
-      let index = 0
-      return attendanceRow.replace(/(<w:t(?:\s[^>]*)?>)[^<]*(<\/w:t>)/g, (_original, open: string, close: string) =>
-        open + xmlText(fields[index++]) + close)
-    })
-    const footerXml = replaceText(footer, 'Generated at date and time', `Generated at ${generationLabel(issue.generatedAt)}`)
-      .replace(refLabel, `<w:t>Reference Code: ${xmlText(issue.referenceCode)}</w:t>`)
-      .replace(footerParagraphStyle, `${footerParagraphStyle}<w:tabs><w:tab w:val="clear" w:pos="${centerTab}"/></w:tabs>`)
-    template.file(footerPart, footerXml, { createFolders: false })
+    const attendanceRows = [...sheet.days].sort((left, right) => left.date.localeCompare(right.date))
+      .map(day => populateAttendanceRow(attendanceRow, day))
+    template.file(footerPart, populateFooter(issue), { createFolders: false })
     template.file(documentPart,
       before + tableStartXml + attendanceRows.join('') + '</w:tbl>' + endParagraphs + document.slice(sectionStart),
       { createFolders: false })

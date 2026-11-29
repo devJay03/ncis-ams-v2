@@ -16,6 +16,7 @@ import { HolidayEvents } from './holiday-events'
 import { Login } from './login'
 import { SettingsPage } from './settings'
 import { BackupsPage } from './backups'
+import { LogsPage } from './logs'
 
 declare global {
   interface Window { attendance?: AttendanceApi }
@@ -24,7 +25,7 @@ declare global {
 export type Action = (operation: () => Promise<unknown>, success?: string, options?: { refresh?: boolean }) => Promise<boolean>
 export type PageProps = { state: Snapshot; api: AttendanceApi; run: Action; busy: boolean }
 
-const signInServiceError = 'The desktop app could not connect to the local sign-in service. Restart RFID Attendance and try again.'
+const signInServiceError = 'The desktop app could not connect to the local sign-in service. Restart NCIS-AMS and try again.'
 
 export function App() {
   const bridge = window.attendance
@@ -95,8 +96,8 @@ export function App() {
   }, [api, authenticated, signedOut])
 
   const bridgeError = window.location.protocol === 'file:'
-    ? 'The desktop sign-in connection could not start. Restart RFID Attendance or reinstall it if the issue persists.'
-    : 'The desktop sign-in connection is unavailable in this window. Run npm run dev from the project folder to open RFID Attendance.'
+    ? 'The desktop sign-in connection could not start. Restart NCIS-AMS or reinstall it if the issue persists.'
+    : 'The desktop sign-in connection is unavailable in this window. Run npm run dev from the project folder to open NCIS-AMS.'
   if (!api || !authenticated) return <Login api={serviceError ? undefined : api} checking={Boolean(api) && authenticated === null}
     serviceError={api ? serviceError : bridgeError} notice={loginNotice}
     signedIn={unavailable => {
@@ -122,6 +123,12 @@ function AttendanceWorkspace({ api, rememberUnavailable, signedOut, onRestoreSig
   onRestoreSignOut: () => void
 }) {
   const [page, setPage] = useState(pageFromLocation)
+  const [theme, setTheme] = useState(readTheme)
+  useEffect(() => {
+    let active = true
+    void api.getTheme().then(saved => { if (active && saved) setTheme(saved) }).catch(() => {})
+    return () => { active = false }
+  }, [api])
   const [reader, setReader] = useState<ReaderStatus>({ state: 'checking', names: [], error: null })
   const [retrying, setRetrying] = useState(false)
   const readerUpdates = useRef(0)
@@ -303,9 +310,14 @@ function AttendanceWorkspace({ api, rememberUnavailable, signedOut, onRestoreSig
     </div>}
   </AttendanceLayout>
 
-  return <DesktopLayout page={page} navigate={navigate} hasReader busy={busy} clockOffset={clockOffset} logout={() => void logout()}>
+  return <DesktopLayout page={page} navigate={navigate} hasReader busy={busy} clockOffset={clockOffset} theme={theme}
+    toggleTheme={() => {
+      const next = theme === 'dark' ? 'light' : 'dark'
+      void run(async () => { await api.setTheme({ theme: next, previous: theme }); setTheme(next) }, undefined, { refresh: false })
+    }} logout={() => void logout()}>
     {noticeElement}
     {page === 'dashboard' ? <Dashboard attendance={loadFailed ? undefined : state?.dashboard} reader={reader} availability={availability} />
+      : page === 'logs' ? <LogsPage api={api} />
       : !props ? <PageBanner title={pageTitle(page)}
         subtitle={availability === 'loading' ? 'Loading workspace…' : 'Workspace data could not be loaded.'}
         action={loadFailed && <Button variant="outline" onClick={retryLoad}>Retry</Button>} />

@@ -4,6 +4,10 @@ import { matchesLocalPassword } from './password'
 
 const developerPasswordHash = 'scrypt$bc9216acc55bb0a70bf82d9bd2d92e5095f00161a05cb981642b05b4f049c460$ffae8c08810c7dd7c767bf7793cbf3e8944af1b956f89f900979a701316f593a22120396f8c39523504cabbcb1f845f9be85d08335fa67713082f2142a313ba1'
 
+export function confirmDeveloperPassword(password: string) {
+  if (!matchesLocalPassword(password, developerPasswordHash)) throw new Error('The developer password is incorrect.')
+}
+
 export class ApplicationClock {
   private unlocked = false
   private offsetMs: number | null = null
@@ -19,7 +23,7 @@ export class ApplicationClock {
   }
 
   unlock(password: string) {
-    if (!matchesLocalPassword(password, developerPasswordHash)) throw new Error('The developer password is incorrect.')
+    confirmDeveloperPassword(password)
     this.unlocked = true
   }
 

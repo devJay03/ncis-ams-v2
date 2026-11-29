@@ -5,7 +5,7 @@ import { validAttendeeEmail, validAttendeePhone } from '../shared/attendee'
 import type { ClassGroup } from '../shared/attendance'
 import { dailyTime } from './schedule'
 import { isStoredPasswordHash } from './password'
-import { approvedTables, attendanceIndex, attendanceTable, attendeeProfileColumns, attendeeStatusUpgrade, calendarUpgrade, issuedReportSchema, issuedReportTriggers, issuedReportsTable, schema, schemaVersion,
+import { approvedTables, attendanceIndex, attendanceTable, attendeeProfileColumns, attendeeStatusUpgrade, calendarUpgrade, issuedReportSchema, issuedReportTriggers, issuedReportUpgrade, issuedReportsTable, schema, schemaVersion,
   timestampTrigger, timestampTriggers, weekdays } from './schema'
 import { attendanceContextCleanup, attendanceContextPrefix, saveAttendanceContext, saveSessionState, sessionStateKey, type HistoricalSession } from './session-state'
 
@@ -227,7 +227,8 @@ export function initializeDatabase(db: Database.Database) {
         if (version === 2 || version === 3) upgradeAttendance(db)
         if (version < 5) db.exec(issuedReportSchema + issuedReportTriggers)
         if (version < 6) db.exec(attendeeStatusUpgrade)
-        db.exec(calendarUpgrade + timestampTrigger('holidays'))
+        if (version < 7) db.exec(calendarUpgrade + timestampTrigger('holidays'))
+        if (version >= 5) db.exec(issuedReportUpgrade)
         db.pragma(`user_version = ${schemaVersion}`)
         return
       }

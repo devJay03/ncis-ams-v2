@@ -1,31 +1,30 @@
-import type { DailyAttendance } from './attendance'
+import type { AttendeeAttendanceRecord, DailyAttendance } from './attendance'
+import { timeSortKey } from './table-sort'
 
-export type AttendanceSort = { field: 'name' | 'timeIn' | 'timeOut'; direction: 'ascending' | 'descending' }
-
-const names = new Intl.Collator('en-PH', { sensitivity: 'base', numeric: true })
-
-export function filterAndSortAttendance(rows: readonly DailyAttendance[], search: string, sort: AttendanceSort) {
+export function filterAttendance(rows: readonly DailyAttendance[], search: string) {
   const query = search.trim().toLocaleLowerCase('en-PH')
-  const { field, direction } = sort
   return rows.filter(row => row.name.toLocaleLowerCase('en-PH').includes(query) ||
-    row.number.toLocaleLowerCase('en-PH').includes(query)).sort((left, right) => {
-    const a = left[field]
-    const b = right[field]
-    if (a === null || b === null) return Number(a === null) - Number(b === null) || left.id - right.id
-    const comparison = field === 'name' ? names.compare(a, b) : a.localeCompare(b)
-    return (direction === 'ascending' ? comparison : -comparison) || left.id - right.id
-  })
+    row.number.toLocaleLowerCase('en-PH').includes(query))
 }
 
-export function attendancePageSize(availableHeight: number, rowHeight: number) {
-  if (availableHeight >= 20 * rowHeight) return 20
-  if (availableHeight >= 15 * rowHeight) return 15
-  return 10
+export function attendanceRemark(row: Omit<AttendeeAttendanceRecord, 'id' | 'dateLogged'>, unavailable = 'Unavailable') {
+  return row.remark ?? [
+    row.timeInRemark ?? (row.timeIn ? unavailable : 'Pending time in'),
+    row.timeOut ? row.timeOutRemark ?? unavailable : 'Pending time out',
+  ].join(' / ')
 }
 
-export function attendancePage<T>(rows: readonly T[], requestedPage: number, size: number) {
-  const pageCount = Math.max(1, Math.ceil(rows.length / size))
-  const page = Math.min(requestedPage, pageCount - 1)
-  const start = page * size
-  return { page, pageCount, start, rows: rows.slice(start, start + size) }
+export const attendanceSortKeys = {
+  timeIn: (row: Pick<DailyAttendance, 'timeIn'>) => timeSortKey(row.timeIn),
+  timeOut: (row: Pick<DailyAttendance, 'timeOut'>) => timeSortKey(row.timeOut),
+  remarks: attendanceRemark,
 }
+
+export const liveAttendanceSortKeys = {
+  ...attendanceSortKeys,
+  number: (row: DailyAttendance) => row.number,
+  name: (row: DailyAttendance) => row.name,
+  type: (row: DailyAttendance) => row.attendeeType,
+}
+
+export const compareAttendanceIds = (left: DailyAttendance, right: DailyAttendance) => left.id - right.id

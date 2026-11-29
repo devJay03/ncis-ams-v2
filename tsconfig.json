@@ -3,6 +3,7 @@
     "target": "ES2022", "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext", "moduleResolution": "Bundler", "jsx": "react-jsx",
     "strict": true, "skipLibCheck": true, "noEmit": true,
+    "types": ["vite/client"],
     "paths": { "@/*": ["./src/*"] }
   },
   "include": ["src", "shared", "vite.config.mts"]

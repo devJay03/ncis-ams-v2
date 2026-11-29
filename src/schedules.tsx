@@ -4,10 +4,16 @@ import { dailyRangeError, dayLabel, scheduleDays, type ScheduleDay, type Schedul
 import { PageBanner, type Page } from '@/components/desktop-layout'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { useSortedTablePage } from '@/lib/use-table-pagination'
+import { TableSortHeader } from '@/components/table-sort-header'
+import { TablePageSizeSelect } from '@/components/table-page-size-select'
+import { TablePagination } from '@/components/table-pagination'
 import { Input } from '@/components/ui/input'
 import { TimePicker } from '@/components/ui/time-picker'
 import type { PageProps } from './app'
 import { EmptyState } from '@/components/empty-state'
+
+const workingDays = (schedule: ScheduleRow) => scheduleDays.filter(day => schedule[`${day}_in`] !== null)
 
 export function SchedulesPage({ state, api, run, busy, navigate }: PageProps & { navigate: (page: Page) => Promise<boolean> }) {
   const [query, setQuery] = useState('')
@@ -15,7 +21,14 @@ export function SchedulesPage({ state, api, run, busy, navigate }: PageProps & {
   const confirmation = useRef<HTMLDialogElement>(null)
   const addButton = useRef<HTMLButtonElement>(null)
   const search = query.trim().toLocaleLowerCase()
-  const schedules = state.schedules.filter(schedule => schedule.title.toLocaleLowerCase().includes(search))
+  const matches = state.schedules.filter(schedule => schedule.title.toLocaleLowerCase().includes(search))
+  const { rows: schedules, sizeSelect, resetPage, pagination, sortHeader } = useSortedTablePage(matches, {
+    title: schedule => schedule.title,
+    days: schedule => {
+      const days = workingDays(schedule)
+      return days.length ? days.map(day => scheduleDays.indexOf(day)) : null
+    },
+  }, { field: 'title', direction: 'ascending' })
 
   useEffect(() => {
     if (removing) confirmation.current?.showModal()
@@ -29,30 +42,36 @@ export function SchedulesPage({ state, api, run, busy, navigate }: PageProps & {
   return <>
     <PageBanner title="Schedules" subtitle="Manage weekly time-in and time-out schedules." />
     <Card>
-      <div className="table-toolbar schedule-toolbar">
-        <label className="search-box"><Search size={17} aria-hidden />
-          <Input type="search" aria-label="Search schedules" placeholder="Search by title" value={query} onChange={event => setQuery(event.target.value)} />
-        </label>
+      <div className="table-toolbar directory-toolbar paged-table-toolbar">
+        <div className="directory-filters">
+          <TablePageSizeSelect {...sizeSelect} />
+          <label className="search-box"><Search size={17} aria-hidden />
+            <Input type="search" aria-label="Search schedules" placeholder="Search by title" value={query}
+              onChange={event => { setQuery(event.target.value); resetPage() }} />
+          </label>
+        </div>
         <Button ref={addButton} variant="success" disabled={busy} onClick={() => void navigate('schedules/new')}><Plus aria-hidden /> Add Schedule</Button>
       </div>
       {schedules.length ? <div className="table-scroll"><table aria-label="Schedules">
-        <thead><tr><th scope="col">Title</th><th scope="col">Working days</th><th scope="col" className="right">Actions</th></tr></thead>
-        <tbody>{schedules.map(schedule => {
-          const workingDays = scheduleDays.filter(day => schedule[`${day}_in`] !== null)
-          return <tr key={schedule.id}>
+        <thead><tr>
+          <TableSortHeader {...sortHeader('title', 'Title')} />
+          <TableSortHeader {...sortHeader('days', 'Working days')} />
+          <th scope="col" className="right">Actions</th>
+        </tr></thead>
+        <tbody>{schedules.map(schedule => <tr key={schedule.id}>
             <td><strong>{schedule.title}</strong></td>
-            <td>{workingDays.map(day => dayLabel(day).slice(0, 3)).join(', ') || 'None'}</td>
+            <td>{workingDays(schedule).map(day => dayLabel(day).slice(0, 3)).join(', ') || 'None'}</td>
             <td><div className="row-actions">
               <Button variant="success" aria-label={`Edit ${schedule.title}`} disabled={busy}
                 onClick={() => void navigate(`schedules/${schedule.id}/edit`)}><Pencil aria-hidden /> Edit</Button>
               <Button variant="destructive" aria-label={`Delete ${schedule.title}`} disabled={busy}
                 onClick={() => setRemoving(schedule)}><Trash2 aria-hidden /> Delete</Button>
             </div></td>
-          </tr>
-        })}</tbody>
+          </tr>)}</tbody>
       </table></div> : <EmptyState icon={<CalendarClock size={22} aria-hidden />}
         title={search ? 'No matching schedules' : 'No schedules yet'}
         description={search ? 'Try another title.' : 'Add a schedule to set weekly working hours.'} />}
+      <TablePagination {...pagination} label="schedules" singular="schedule" />
     </Card>
     <dialog ref={confirmation} className="delete-confirmation" aria-labelledby="schedule-delete-title"
       aria-describedby="schedule-delete-description" onCancel={event => {

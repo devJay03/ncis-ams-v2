@@ -5,15 +5,16 @@ import { eventError, type CalendarEvent, type CalendarEventInput } from '../shar
 import { cutoffAttendeeTypes, cutoffPeriods, type CutoffAttendeeType, type CutoffFilter } from '../shared/cutoff-report'
 import type { OjtReportSnapshot, OjtWeek, OjtWeeklyReport } from '../shared/ojt-weekly'
 import { duplicateAttendeeCard, duplicateAttendeeNumber, invalidAttendeeSchedule, missingAttendeeCard, validCardUid,
-  validateAttendeeFields, type AttendeeInput, type AttendeeRow, type AttendeeSaveResult, type AttendeeStatus, type AttendeeType } from '../shared/attendee'
+  validateAttendeeFields, type AttendeeInput, type AttendeeRow, type AttendeeSaveResult, type AttendeeStatus } from '../shared/attendee'
 import type { AttendeeAttendanceFilters, AttendeeAttendanceRecord, ClassGroup, DailyAttendance, DashboardAttendance, RecordRow, Report, ReportFilters, ScanResult, Student } from '../shared/attendance'
 import { passwordChangeError, type ArchivedAttendance, type ArchivePage, type ArchivePreview, type ArchiveQuery,
-  type DateRange, type PasswordChange } from '../shared/settings'
+  type DateRange, type PasswordChange, type ReportGenerationSettings } from '../shared/settings'
 import { dailyRangeError, dayLabel, scheduleDays, scheduleTimeFields, type ScheduleInput, type ScheduleRow, type ScheduleTimes } from '../shared/schedule'
 import { initializeDatabase, normalizeRfid } from './migration'
+import type { RunAudit } from './audit-log'
 import { dailyTime, expectedTimes, timeInRemark, timeOutRemark } from './schedule'
 import { adjustedRemarks, attendanceExcuse, excusedRemark, missingAttendance, scanMilliseconds } from './attendance-excuse'
-import { buildCutoffReport, buildOjtReport, ojtWeek, ojtWeeks, type OjtRosterEntry, type OjtScan } from './ojt-weekly'
+import { buildCutoffReport, buildCutoffSnapshot, buildOjtReport, ojtWeeks, type OjtRosterEntry, type OjtScan } from './ojt-weekly'
 import { IssuedOjtReports } from './issued-ojt-reports'
 import { hashLocalPassword, matchesLocalPassword } from './password'
 import { clearIssuedReports, exportSqlBackup, IssuanceConflict, replaceBackupData, restoreSqlBackup, validateDatabase } from './sql-backup'
@@ -76,11 +77,17 @@ export { hashLocalPassword } from './password'
 
 type StoredAttendance = { timeIn: string | null; timeOut: string | null; archived: number; deletedAt: string | null }
 
+function applyReportStart(periods: OjtWeek[], start: string) {
+  return periods.flatMap(period => period.to < start ? [] :
+    [period.from < start ? { ...period, coverageFrom: start } : period])
+}
+
 export class AttendanceDatabase {
   private readonly db: Database.Database
   readonly issuedOjtReports: IssuedOjtReports
 
-  constructor(source: string | Database.Database) {
+  constructor(source: string | Database.Database, private readonly audit?: RunAudit,
+    private readonly reportGeneration?: () => ReportGenerationSettings) {
     this.db = typeof source === 'string' ? new Database(source) : source
     this.issuedOjtReports = new IssuedOjtReports(this.db)
     try {
@@ -94,6 +101,50 @@ export class AttendanceDatabase {
 
   close() {
     this.db.close()
+  }
+
+  auditActor(userId: number) {
+    return this.db.prepare("SELECT id AS actorId, username FROM users WHERE id = ? AND role = 'admin' AND is_active = 1")
+      .get(userId) as { actorId: number; username: string } | undefined
+  }
+
+  auditKnownUsername(username: string) {
+    return this.db.prepare('SELECT username FROM users WHERE username = ?').pluck()
+      .get(username) as string | undefined
+  }
+
+  auditAttendees(ids: number[]) {
+    return this.db.prepare(`SELECT id AS ID, ${attendeeName} AS Name, status AS Status,
+      schedule_id AS Schedule, attendee_type AS Type FROM attendees a
+      WHERE deleted_at IS NULL AND id IN (SELECT value FROM json_each(?)) ORDER BY id`)
+      .all(JSON.stringify(ids)) as { ID: number; Name: string; Status: string; Schedule: number | null; Type: string | null }[]
+  }
+
+  auditAttendeeId(number: string) {
+    return this.db.prepare('SELECT id FROM attendees WHERE school_id = ?').pluck().get(number.trim()) as number | undefined
+  }
+
+  auditPrivateAttendeeChanges(input: AttendeeInput) {
+    if (input.id === undefined) return []
+    const result = this.db.prepare(`SELECT school_id IS NOT @number AS "School ID",
+      phone_number IS NOT @phone AS "Phone number", email_address IS NOT @email AS Email,
+      @uid IS NOT NULL AND rfid IS NOT @uid AS "RFID assignment" FROM attendees WHERE id = @id`)
+      .get({ id: input.id, number: input.number.trim(), phone: input.phoneNumber.trim() || null,
+        email: input.email.trim() || null, uid: input.card?.uid.trim().toUpperCase() ?? null }) as Record<string, number> | undefined
+    return Object.keys(result ?? {}).filter(field => result?.[field])
+  }
+
+  auditSchedule(id: number) {
+    return this.db.prepare(`SELECT id AS ID, title AS Title, ${scheduleTimeFields.join(', ')}
+      FROM schedules WHERE id = ? AND deleted_at IS NULL`).get(id) as Record<string, string | number | null> | undefined
+  }
+
+  auditCalendarEvent(id: number, test: boolean) {
+    const row = this.db.prepare(`SELECT ${eventFields} FROM holidays WHERE id = ? AND is_test = ?`)
+      .get(id, Number(test)) as CalendarEvent | undefined
+    if (!row) return undefined
+    return { ID: row.id, Name: row.name, Type: row.type, 'Start date': row.startDate, 'End date': row.endDate,
+      'Start time': row.startTime, 'End time': row.endTime }
   }
 
   clearTestAttendance(backup?: () => void) {
@@ -117,19 +168,20 @@ export class AttendanceDatabase {
     const error = eventError(input)
     if (error) throw new Error(error)
     const event = { ...input, name: input.name.trim(), test: Number(test) }
-    this.db.transaction(() => {
+    return this.db.transaction(() => {
       const duplicate = this.calendarEvents(test, event.startDate, event.endDate).some(row =>
         row.id !== event.id && row.type === event.type && row.startDate === event.startDate && row.endDate === event.endDate &&
         row.startTime === event.startTime && row.endTime === event.endTime &&
         row.name.trim().normalize('NFC').toLowerCase() === event.name.normalize('NFC').toLowerCase())
       if (duplicate) throw new Error('An identical holiday or event already exists.')
       if (event.id === undefined) {
-        this.db.prepare(`INSERT INTO holidays (name, event_type, start_date, end_date, start_time, end_time, is_test)
-          VALUES (@name, @type, @startDate, @endDate, @startTime, @endTime, @test)`).run(event)
+        return Number(this.db.prepare(`INSERT INTO holidays (name, event_type, start_date, end_date, start_time, end_time, is_test)
+          VALUES (@name, @type, @startDate, @endDate, @startTime, @endTime, @test)`).run(event).lastInsertRowid)
       } else if (!this.db.prepare(`UPDATE holidays SET name = @name, event_type = @type, start_date = @startDate,
         end_date = @endDate, start_time = @startTime, end_time = @endTime WHERE id = @id AND is_test = @test`).run(event).changes) {
         throw new Error('This event is unavailable for editing.')
       }
+      return event.id
     }).immediate()
   }
 
@@ -436,7 +488,7 @@ export class AttendanceDatabase {
       if (error) throw new Error(`${dayLabel(day)}. ${error}`)
     }
 
-    this.db.transaction(() => {
+    return this.db.transaction(() => {
       const duplicate = this.db.prepare('SELECT deleted_at FROM schedules WHERE title = ? AND id IS NOT ?')
         .get(title, id ?? null) as { deleted_at: string | null } | undefined
       if (duplicate) {
@@ -445,17 +497,17 @@ export class AttendanceDatabase {
       }
       const values = scheduleTimeFields.map(field => times[field])
       if (id === undefined) {
-        this.db.prepare(`
+        return Number(this.db.prepare(`
           INSERT INTO schedules (title, ${scheduleTimeFields.join(', ')})
           VALUES (?, ${scheduleTimeFields.map(() => '?').join(', ')})
-        `).run(title, ...values)
-        return
+        `).run(title, ...values).lastInsertRowid)
       }
       const result = this.db.prepare(`
         UPDATE schedules SET title = ?, ${scheduleTimeFields.map(field => `${field} = ?`).join(', ')}
         WHERE id = ? AND deleted_at IS NULL
       `).run(title, ...values, id)
       if (!result.changes) throw new Error('Schedule was not found.')
+      return id
     }).immediate()
   }
 
@@ -625,6 +677,26 @@ export class AttendanceDatabase {
   }
 
   saveDailyAttendance(attendeeId: number, date: string, timeIn: string | null, timeOut: string | null) {
+    const save = () => this.writeDailyAttendance(attendeeId, date, timeIn, timeOut)
+    return this.audit ? this.audit('attendance', 'Manually saved attendance', entry => {
+      const previous = this.auditDailyAttendance(attendeeId, date)
+      entry.details['Affected record'] = { 'Attendee ID': attendeeId, Date: date }
+      entry.details.Before = previous ?? null
+      const result = save()
+      entry.details.After = this.auditDailyAttendance(attendeeId, date) ?? null
+      return result
+    }) : save()
+  }
+
+  private auditDailyAttendance(attendeeId: number, date: string) {
+    return this.db.prepare(`SELECT t.id AS ID, t.time_in AS "Time in", t.time_out AS "Time out",
+      a.id AS "Attendee ID", ${attendeeName} AS Name
+      FROM attendances t JOIN attendees a ON a.id = t.attendee_id
+      WHERE t.attendee_id = ? AND t.date_logged = ? AND t.is_test = 0 AND t.deleted_at IS NULL`)
+      .get(attendeeId, date) as Record<string, string | number | null> | undefined
+  }
+
+  private writeDailyAttendance(attendeeId: number, date: string, timeIn: string | null, timeOut: string | null) {
     if ([timeIn, timeOut].some(time => time !== null && !dailyTime.test(time))) throw new Error('Invalid attendance time.')
     return this.db.transaction(() => {
       const attendee = this.db.prepare(`
@@ -789,13 +861,19 @@ export class AttendanceDatabase {
   }
 
   archiveAttendance(range: DateRange, token: string) {
-    return this.db.transaction(() => {
+    const archive = () => this.db.transaction(() => {
       const selection = this.archiveSelection(range)
       if (selection.token !== token || !selection.count) throw new Error('The matching records have changed. Preview the date range again.')
       return this.db.prepare(`
         UPDATE attendances AS t SET is_archived = 1 WHERE ${visibleAttendance} AND t.date_logged BETWEEN @from AND @to
       `).run(range).changes
     }).immediate()
+    return this.audit ? this.audit('attendance', 'Archived attendance records', entry => {
+      entry.details['Date range'] = { From: range.from, To: range.to }
+      const count = archive()
+      entry.details['Records archived'] = count
+      return count
+    }) : archive()
   }
 
   listArchived({ from, to, search, page }: ArchiveQuery): ArchivePage {
@@ -816,12 +894,20 @@ export class AttendanceDatabase {
   }
 
   restoreAttendance(id: number) {
-    return this.db.transaction(() => {
+    const restore = () => this.db.transaction(() => {
       // Flip the flag on the original row. The daily unique key remains reserved while archived.
       if (!this.db.prepare(`UPDATE attendances AS t SET is_archived = 0 WHERE t.id = ? AND ${archivedAttendance}`).run(id).changes) {
         throw new Error('This record is no longer in the archive.')
       }
     }).immediate()
+    return this.audit ? this.audit('attendance', 'Restored an attendance record', entry => {
+      const record = this.db.prepare(`
+        SELECT t.id AS ID, t.attendee_id AS "Attendee ID", t.date_logged AS Date, t.is_test AS "Test record"
+        FROM attendances t WHERE t.id = ?`).get(id) as Record<string, string | number> | undefined
+      entry.developer ||= record?.['Test record'] === 1
+      entry.details['Affected record'] = record ?? { ID: id }
+      return restore()
+    }) : restore()
   }
 
   report(filters: ReportFilters): Report {
@@ -845,6 +931,8 @@ export class AttendanceDatabase {
 
   ojtReportWeeks(now = new Date()) {
     const { date } = attendanceClock(now)
+    const start = this.reportGeneration?.().ojtStartDate
+    if (start) return start > date ? [] : applyReportStart(ojtWeeks(start, date), start)
     const first = this.db.prepare(`
       SELECT min(firstDate) FROM (
         SELECT min(t.date_logged) AS firstDate ${attendanceSource}
@@ -868,8 +956,8 @@ export class AttendanceDatabase {
   private weeklyReport(from: string, now: Date, issue = false): OjtWeeklyReport {
     const clock = attendanceClock(now)
     return this.db.transaction(() => {
-      if (!this.ojtReportWeeks(now).some(week => week.from === from)) throw new Error('This reporting week is unavailable.')
-      const week = ojtWeek(from, clock.date)
+      const week = this.ojtReportWeeks(now).find(candidate => candidate.from === from)
+      if (!week) throw new Error('This reporting week is unavailable.')
       const { roster, scans, events } = this.reportAttendance(week, clock.date, ['OJT'])
       return buildOjtReport(week, roster, scans, events, clock, issue)
     })()
@@ -877,6 +965,8 @@ export class AttendanceDatabase {
 
   cutoffReportPeriods(now = new Date()) {
     const { date } = attendanceClock(now)
+    const start = this.reportGeneration?.().cutoffStartDate
+    if (start) return start > date ? [] : applyReportStart(cutoffPeriods(start, date), start)
     const first = this.db.prepare(`
       SELECT min(t.date_logged) ${attendanceSource}
       WHERE ${officialAttendanceByType} AND t.date_logged <= @date
@@ -885,18 +975,24 @@ export class AttendanceDatabase {
   }
 
   cutoffAttendanceReport(from: string, filter: CutoffFilter, now = new Date()) {
-    const clock = attendanceClock(now)
-    return this.db.transaction(() => {
-      const period = this.cutoffReportPeriods(now).find(candidate => candidate.from === from)
-      if (!period) throw new Error('This attendance cutoff is unavailable.')
-      const { roster, scans, events } = this.reportAttendance(period, clock.date, cutoffAttendeeTypes)
-      return buildCutoffReport(period, roster, scans, events, clock, filter)
-    })()
+    return this.db.transaction(() => buildCutoffReport(...this.cutoffAttendanceData(from, now), filter))()
   }
 
-  private reportAttendance<Type extends 'OJT' | CutoffAttendeeType>({ from, to }: Pick<OjtWeek, 'from' | 'to'>,
+  cutoffReportSnapshot(from: string, filter: CutoffFilter, now = new Date()) {
+    return this.db.transaction(() => buildCutoffSnapshot(...this.cutoffAttendanceData(from, now), filter))()
+  }
+
+  private cutoffAttendanceData(from: string, now: Date) {
+    const clock = attendanceClock(now)
+    const period = this.cutoffReportPeriods(now).find(candidate => candidate.from === from)
+    if (!period) throw new Error('This attendance cutoff is unavailable.')
+    const { roster, scans, events } = this.reportAttendance(period, clock.date, cutoffAttendeeTypes)
+    return [period, roster, scans, events, clock] as const
+  }
+
+  private reportAttendance<Type extends 'OJT' | CutoffAttendeeType>({ from, to, coverageFrom }: OjtWeek,
     today: string, types: readonly Type[]) {
-    const range = { from, to, today, types: JSON.stringify(types) }
+    const range = { from: coverageFrom ?? from, to, today, types: JSON.stringify(types) }
     const roster = this.db.prepare(`
         SELECT a.id AS attendeeId, a.school_id AS number, ${attendeeName} AS name, a.schedule_id AS scheduleId, a.attendee_type AS attendeeType,
           date(a.created_at, '+8 hours') AS startDate, date(a.deleted_at, '+8 hours') AS endDate

@@ -2,7 +2,7 @@ import { dayLabel, weekdays } from './schedule'
 import { attendanceClock, calendarDate, formatAttendanceTime, shiftDate } from './attendance-time'
 import type { AttendanceExcuse } from './calendar-event'
 
-export type OjtWeek = { from: string; to: string; status: 'Ongoing' | 'Completed' }
+export type OjtWeek = { from: string; to: string; status: 'Ongoing' | 'Completed'; coverageFrom?: string }
 export type OjtDay = {
   date: string
   timeIn: string | null
@@ -30,6 +30,15 @@ export const referencePattern = new RegExp(`^EDP(?:-[${referenceAlphabet}]{4}){3
 
 export function weekDates(from: string, length = 5) {
   return Array.from({ length }, (_, index) => shiftDate(from, index))
+}
+
+export function reportDates({ from, to, coverageFrom }: Pick<OjtWeek, 'from' | 'to' | 'coverageFrom'>) {
+  const dates: string[] = []
+  for (let date = coverageFrom ?? from; date <= to; date = shiftDate(date, 1)) {
+    dates.push(date)
+    if (date === to) break
+  }
+  return dates
 }
 
 export function weeklyTotals(days: OjtDay[]) {

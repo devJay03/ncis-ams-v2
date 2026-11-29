@@ -9,10 +9,11 @@ const { AttendanceDatabase } = require('../dist-electron/electron/database')
 const { CardReader } = require('../dist-electron/electron/reader')
 const { timeInRemark, timeOutRemark } = require('../dist-electron/electron/schedule')
 const { scheduleTimeFields } = require('../dist-electron/shared/schedule')
-const { attendancePage, attendancePageSize, filterAndSortAttendance } = require('../dist-electron/shared/attendance-table')
+const { filterAttendance, compareAttendanceIds, liveAttendanceSortKeys } = require('../dist-electron/shared/attendance-table')
+const { sortTableRows, timeSortKey, weekdaySortKey } = require('../dist-electron/shared/table-sort')
+const { defaultTablePageSize, paginateTableRows, tablePageSizes } = require('../dist-electron/shared/table-pagination')
 const { formatAttendanceTime, parseAttendanceTime } = require('../dist-electron/shared/attendance-time')
-const { cutoffPeriods, cutoffDates, sortCutoffs } = require('../dist-electron/shared/cutoff-report')
-const { cutoffAttendanceHtml } = require('../dist-electron/electron/weekly-attendance-pdf')
+const { cutoffPeriods, cutoffDates } = require('../dist-electron/shared/cutoff-report')
 const { renderedHours, weekLabel, weeklyTotals } = require('../dist-electron/shared/ojt-weekly')
 
 const monday = new Date('2026-11-30T09:00:00+08:00')
@@ -191,8 +192,8 @@ test('cutoff periods are inclusive, continuous, and sortable across month and ye
     { from: '2025-12-26', to: '2026-01-10', status: 'Completed' },
     { from: '2025-12-11', to: '2025-12-25', status: 'Completed' },
   ])
-  assert.deepEqual(sortCutoffs(periods, 'to', 'ascending'), [...periods].reverse())
-  assert.deepEqual(sortCutoffs([...periods].reverse(), 'from', 'descending'), periods)
+  assert.deepEqual(sortTableRows(periods, period => period.to, 'ascending'), [...periods].reverse())
+  assert.deepEqual(sortTableRows([...periods].reverse(), period => period.from, 'descending'), periods)
   assert.equal(cutoffPeriods('2026-01-11', '2026-01-10').length, 1)
 })
 
@@ -228,12 +229,11 @@ test('cutoff reports and export include both endpoints and filter the recorded a
   assert.equal(faculty.rows.length, 1)
   assert.equal(faculty.rows[0].date, from)
   assert.equal(app.cutoffAttendanceReport(from, 'Staff', nextDay).rows.some(row => row.attendeeType === 'Faculty'), false)
-  const html = cutoffAttendanceHtml(faculty, 'Faculty')
-  assert.match(html, /Faculty &amp; Staff Cutoff Attendance Report/)
-  assert.match(html, /December 26, 2025.*January 10, 2026.*Completed.*Faculty/)
-  assert.match(html, /Casey Sample.*Faculty/)
-  assert.match(html, /Required.*Excused.*Worked/)
-  assert.doesNotMatch(html, /Staff Example|Weekly Attendance Report/)
+  const snapshot = app.cutoffReportSnapshot(from, 'Faculty', nextDay)
+  assert.deepEqual(snapshot.period, { from, to, status: 'Completed' })
+  assert.deepEqual(snapshot.sheets.map(sheet => [sheet.name, sheet.days.map(day => day.attendeeType)]),
+    [['Casey Sample', ['Faculty']]])
+  assert.equal(snapshot.sheets[0].absences, 0)
 })
 
 test('attendee history is read-only, uses inclusive dates, and isolates simulated rows', t => {
@@ -577,27 +577,51 @@ test('developer cleanup rolls back together and preserves every genuine row on o
   assert.deepEqual(sql.prepare("SELECT key, value FROM settings WHERE key LIKE 'ncis.desktop.attendance_context.%'").all(), [settingsBefore[0]])
 })
 
-test('search, sorting and page selection handle leading zeros, pending times and resize', () => {
+test('search and sorting handle leading zeros and pending times', () => {
   const rows = [
     { id: 1, number: '00120', name: 'Charlie', timeIn: '10:00:00', timeOut: '16:00:00' },
     { id: 2, number: '00122', name: 'alice', timeIn: '11:00:00', timeOut: null },
     { id: 3, number: '01001', name: 'Bravo', timeIn: '08:00:00', timeOut: '17:00:00' },
   ]
-  const select = (query, field, direction) => filterAndSortAttendance(rows, query, { field, direction }).map(row => row.id)
+  const select = (query, field, direction) =>
+    sortTableRows(filterAttendance(rows, query), liveAttendanceSortKeys[field], direction, compareAttendanceIds).map(row => row.id)
   assert.deepEqual(select(' 0012 ', 'name', 'ascending'), [2, 1])
   assert.deepEqual(select('ALICE', 'name', 'descending'), [2])
   assert.deepEqual(select('', 'name', 'descending'), [1, 3, 2])
   assert.deepEqual(select('', 'timeIn', 'ascending'), [3, 1, 2])
   assert.deepEqual(select('', 'timeOut', 'descending'), [3, 1, 2])
   assert.deepEqual(select('', 'timeOut', 'ascending'), [1, 3, 2])
-  assert.equal(attendancePageSize(479, 32), 10)
-  assert.equal(attendancePageSize(480, 32), 15)
-  assert.equal(attendancePageSize(639, 32), 15)
-  assert.equal(attendancePageSize(640, 32), 20)
-  const records = Array.from({ length: 31 }, (_, index) => index)
-  assert.deepEqual(attendancePage(records, 3, 10), { page: 3, pageCount: 4, start: 30, rows: [30] })
-  assert.deepEqual(attendancePage(records, 3, 15), { page: 2, pageCount: 3, start: 30, rows: [30] })
-  assert.deepEqual(attendancePage([], 2, 20), { page: 0, pageCount: 1, start: 0, rows: [] })
+})
+
+test('table sort keys handle numeric IDs, calendar weekdays, actual time, and missing values', () => {
+  const ids = ['00019', '3', '2', '']
+  assert.deepEqual(sortTableRows(ids, value => value, 'ascending'), ['2', '3', '00019', ''])
+  assert.deepEqual(sortTableRows(ids, value => value, 'descending'), ['00019', '3', '2', ''])
+  assert.deepEqual(ids, ['00019', '3', '2', ''])
+
+  const dates = ['2026-11-28', '2026-11-22', '2026-11-30', '2026-11-26']
+  assert.deepEqual(sortTableRows(dates, weekdaySortKey, 'ascending'),
+    ['2026-11-30', '2026-11-26', '2026-11-28', '2026-11-22'])
+  const times = ['13:00:00', '08:30', null, '08:30:01', '00:00:00']
+  assert.deepEqual(sortTableRows(times, timeSortKey, 'ascending'), ['00:00:00', '08:30', '08:30:01', '13:00:00', null])
+  assert.deepEqual(sortTableRows(times, timeSortKey, 'descending'), ['13:00:00', '08:30:01', '08:30', '00:00:00', null])
+})
+
+test('table pagination supports every size, clamps the last page, and handles no matches', () => {
+  const records = Array.from({ length: 61 }, (_, index) => index)
+  assert.equal(defaultTablePageSize, '10')
+  assert.deepEqual(tablePageSizes, ['10', '20', '50', 'all'])
+  for (const size of tablePageSizes) {
+    const limit = size === 'all' ? records.length : Number(size)
+    const pageCount = Math.ceil(records.length / limit)
+    assert.deepEqual(paginateTableRows(records, 1, size), {
+      page: 1, pageCount, total: records.length, rows: records.slice(0, limit),
+    })
+    assert.deepEqual(paginateTableRows(records, 99, size), {
+      page: pageCount, pageCount, total: records.length, rows: records.slice((pageCount - 1) * limit),
+    })
+    assert.deepEqual(paginateTableRows([], 2, size), { page: 1, pageCount: 1, total: 0, rows: [] })
+  }
 })
 
 test('reader suppresses repeated presentations, discards in-flight reads on disconnect and resumes after removal', async t => {

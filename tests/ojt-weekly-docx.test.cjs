@@ -21,6 +21,7 @@ test('weekly OJT Word copies retain all letterhead parts and the original page s
     { date: '2026-11-24', timeIn: '08:00:00', timeOut: null, renderedSeconds: null, remarks: 'Missing Time Out' },
     { date: '2026-11-25', timeIn: '00:00:00', timeOut: '12:00:00', renderedSeconds: 43200, remarks: 'On Time' },
     { date: '2026-11-26', timeIn: null, timeOut: null, renderedSeconds: null, remarks: 'Absent' },
+    { date: '2026-11-27', timeIn: null, timeOut: null, renderedSeconds: null, remarks: 'Outside OJT roster' },
   ]
   const first = await JSZip.loadAsync(await populate(week, {
     attendeeId: 1, number: 'QA-001', name: 'A long OJT name with <angle brackets> & accents Peña', days: [...days].reverse(),
@@ -46,6 +47,7 @@ test('weekly OJT Word copies retain all letterhead parts and the original page s
     'Tuesday', 'November 24, 2026', '8:00 AM', 'Pending', 'Missing Time Out',
     'Wednesday', 'November 25, 2026', '12:00 AM', '12:00 PM', 'None',
     'Thursday', 'November 26, 2026', 'N/A', 'N/A', 'Absent',
+    'Friday', 'November 27, 2026', 'N/A', 'N/A', 'Unregistered',
   ])
   assert.doesNotMatch(table, /<w:shd|Rendered Hours|Total|signature/)
   const secondXml = await second.file(part).async('string')

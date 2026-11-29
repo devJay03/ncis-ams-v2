@@ -1,8 +1,10 @@
 import { useRef, useState, type FormEvent } from 'react'
-import { CircleAlert, ContactRound } from 'lucide-react'
+import { CircleAlert } from 'lucide-react'
+import logo from '@/assets/ncis-ams.png'
 import type { AttendanceApi } from '../shared/attendance'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { errorText } from '@/lib/utils'
 const attendanceHero = new URL('./assets/rfid-attendance.svg', import.meta.url).href
 
 export function Login({ api, checking, serviceError, notice, signedIn }: {
@@ -37,8 +39,8 @@ export function Login({ api, checking, serviceError, notice, signedIn }: {
         setError('Incorrect username or password.')
         password.current?.select()
       }
-    } catch {
-      setError('The local sign-in service is unavailable. Try again.')
+    } catch (error) {
+      setError(errorText(error))
     } finally {
       pending.current = false
       setBusy(false)
@@ -50,7 +52,7 @@ export function Login({ api, checking, serviceError, notice, signedIn }: {
     <section className="login-panel" aria-labelledby="login-title">
       <div className="login-content">
         <div className="brand login-brand">
-          <span className="brand-mark"><ContactRound size={22} aria-hidden /></span>
+          <img className="brand-mark" src={logo} alt="" />
           <span className="brand-copy"><strong>NCIS-AMS</strong><small>Attendance Management System</small></span>
         </div>
         <header className="login-heading">

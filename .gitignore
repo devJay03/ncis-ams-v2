@@ -4,6 +4,9 @@ dist-electron/
 release/
 /build/ojt-converter/
 /build/ojt-attendance-test/
+# Local database backups. Existing tracked fixtures remain versioned.
+/docs/backups/*
+.cache/
 .vite/
 /coverage/
 *.tsbuildinfo

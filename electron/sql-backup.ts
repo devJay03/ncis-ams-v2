@@ -7,9 +7,9 @@ import { basename, dirname, join } from 'node:path'
 import { z } from 'zod'
 import { attendanceClock } from '../shared/attendance-time'
 import { isStoredPasswordHash, localPasswordHash } from './password'
-import { approvedTables, issuedReportsTable, issuedReportTriggers, schema, schemaV4, schemaV5, schemaV6, schemaVersion, timestampTriggers } from './schema'
+import { approvedTables, issuedReportsTable, issuedReportTriggers, schema, schemaV4, schemaV5, schemaV6, schemaV7, schemaVersion, timestampTriggers } from './schema'
 import { attendanceContextCleanup, attendanceContextPrefix, sessionStateKey } from './session-state'
-import { validateIssuedOjtSnapshot } from './issued-ojt-reports'
+import { validateIssuedReportSnapshot } from './issued-ojt-reports'
 
 type Table = typeof approvedTables[number]
 type Value = string | bigint | Buffer | null
@@ -27,6 +27,7 @@ const legacyFormats = [
   { version: 4, header: backupHeader(4, schemaV4), footer: backupFooter(4) },
   { version: 5, header: backupHeader(5, schemaV5), footer: backupFooter(5, issuedReportTriggers.trim() + '\n') },
   { version: 6, header: backupHeader(6, schemaV6), footer: backupFooter(6, issuedReportTriggers.trim() + '\n') },
+  { version: 7, header: backupHeader(7, schemaV7), footer: backupFooter(7, issuedReportTriggers.trim() + '\n') },
 ]
 const checksumLabel = '-- SHA256 '
 const maxBytes = 128 * 1024 * 1024
@@ -195,7 +196,7 @@ export function validateSnapshot(stage: Database.Database, complete = false) {
     SELECT snapshot, period_from AS "from", period_to AS "to", ojt_count AS count FROM issued_reports
   `).iterate() as Iterable<{ snapshot: string; from: string; to: string; count: number }>) {
     try {
-      validateIssuedOjtSnapshot(issue.snapshot, issue.from, issue.to, issue.count)
+      validateIssuedReportSnapshot(issue.snapshot, issue.from, issue.to, issue.count)
     } catch {
       throw new Error('The backup contains an invalid issued report snapshot.')
     }
@@ -233,7 +234,7 @@ export function stageSqlBackup(source: string): Database.Database {
   try {
     stage.transaction(() => {
       const importLayouts = new Map(layouts)
-      if (legacy) importLayouts.set('holidays', legacyHolidayLayout)
+      if (legacy && legacy.version < 7) importLayouts.set('holidays', legacyHolidayLayout)
       if (legacy && legacy.version < 6) importLayouts.set('attendees', legacyAttendeeLayout)
       if (legacy?.version === 4) importLayouts.delete(issuedReportsTable)
       const statements = new Map([...importLayouts].map(([table, layout]) => [table, stage.prepare(layout.insert)]))
@@ -356,7 +357,8 @@ export function restoreSqlBackup(db: Database.Database, stage: Database.Database
 
 export function validateBackupSchema(db: Database.Database) {
   const tables = db.pragma('table_list') as { schema: string; name: string; type: string }[]
-  if (db.pragma('user_version', { simple: true }) !== schemaVersion) {
+  const version = db.pragma('user_version', { simple: true })
+  if (version !== schemaVersion && version !== 7) {
     throw new Error('Select a SQLite backup created with the current NCIS-AMS database version.')
   }
   for (const [table, { columns }] of layouts) {

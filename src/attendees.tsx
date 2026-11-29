@@ -6,10 +6,13 @@ import {
 } from '../shared/attendee'
 import { PageBanner, type Page } from '@/components/desktop-layout'
 import { ScannerAlert } from '@/components/scanner-alert'
+import { TablePageSizeSelect } from '@/components/table-page-size-select'
 import { TablePagination } from '@/components/table-pagination'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
-import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
+import { useSortedTablePage } from '@/lib/use-table-pagination'
+import { TableSortHeader } from '@/components/table-sort-header'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { errorText } from '@/lib/utils'
@@ -17,7 +20,7 @@ import type { PageProps } from './app'
 import { EmptyState } from '@/components/empty-state'
 
 type ReaderControls = { retrying: boolean; retry: () => void }
-const pageSize = 15
+type DeleteSelection = { ids: number[]; trigger: HTMLButtonElement; attendeeName?: string }
 const filterTypes: AttendeeType[] = ['Faculty', 'Staff', 'OJT', 'Officer']
 // Match the database's SQLite NOCASE collation for ID numbers.
 const foldId = (value: string) => value.replace(/[A-Z]/g, letter => letter.toLowerCase())
@@ -28,48 +31,50 @@ export function AttendeesPage({ api, state, run, busy, navigate, retrying, retry
 }) {
   const [query, setQuery] = useState('')
   const [typeFilter, setTypeFilter] = useState('all')
-  const [statusFilter, setStatusFilter] = useState('all')
+  const [statusFilter, setStatusFilter] = useState('Active')
   const [selected, setSelected] = useState<Set<number>>(() => new Set())
-  const [page, setPage] = useState(1)
-  const [removing, setRemoving] = useState<number[] | null>(null)
+  const [removing, setRemoving] = useState<DeleteSelection | null>(null)
   const [archiving, setArchiving] = useState<number[] | null>(null)
   const [editor, setEditor] = useState<{ attendee?: AttendeeRow; trigger: HTMLButtonElement } | null>(null)
-  const confirmation = useRef<HTMLDialogElement>(null)
   const archiveConfirmation = useRef<HTMLDialogElement>(null)
   const addButton = useRef<HTMLButtonElement>(null)
   const selectAll = useRef<HTMLInputElement>(null)
   const scheduleTitles = new Map(state.schedules.map(schedule => [schedule.id, schedule.title]))
   const scheduleTitle = (id: number | null) => id === null ? 'Unassigned' : scheduleTitles.get(id) ?? 'Unavailable'
   const search = query.trim().toLocaleLowerCase()
-  const filtering = Boolean(search || typeFilter !== 'all' || statusFilter !== 'all')
+  const filtering = Boolean(search || typeFilter !== 'all' || (statusFilter !== 'all' && state.attendees.length))
   const matches = state.attendees.filter(row =>
     (typeFilter === 'all' || row.attendeeType === typeFilter) &&
     (statusFilter === 'all' || row.status === statusFilter) &&
     [row.number, row.name, row.attendeeType, row.uid, scheduleTitle(row.scheduleId)]
       .some(value => value?.toLocaleLowerCase().includes(search)))
-  const pageCount = Math.max(1, Math.ceil(matches.length / pageSize))
-  const currentPage = Math.min(page, pageCount)
-  const rows = matches.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+  const { pageSize, rows, sizeSelect, resetPage, pagination, sortHeader } = useSortedTablePage(matches, {
+    number: row => row.number,
+    name: row => row.name,
+    type: row => row.attendeeType,
+    schedule: row => row.scheduleId === null ? null : scheduleTitles.get(row.scheduleId),
+    status: row => row.status,
+  }, { field: 'name', direction: 'ascending' })
   const selectedOnPage = rows.filter(row => selected.has(row.id)).length
   const allOnPage = rows.length > 0 && selectedOnPage === rows.length
   const partiallySelected = selectedOnPage > 0 && !allOnPage
   const archiveIds = matches.filter(row => selected.has(row.id) && row.status === 'Active').map(row => row.id)
   const restoreIds = matches.filter(row => selected.has(row.id) && row.status === 'Archived').map(row => row.id)
+  const archiveLabel = `Archive ${archiveIds.length} selected active ${archiveIds.length === 1 ? 'attendee' : 'attendees'}`
+  const archivedSelection = `${restoreIds.length} selected archived ${restoreIds.length === 1 ? 'attendee' : 'attendees'}`
+  const deleteLabel = `Permanently delete ${archivedSelection}`
+  const restoreLabel = `Restore ${archivedSelection}`
 
   useLayoutEffect(() => {
     if (selectAll.current) selectAll.current.indeterminate = partiallySelected
   }, [partiallySelected])
 
   useEffect(() => {
-    if (removing) confirmation.current?.showModal()
-  }, [removing])
-
-  useEffect(() => {
     if (archiving) archiveConfirmation.current?.showModal()
   }, [archiving])
 
   function resetSelection() {
-    setPage(1)
+    resetPage()
     setSelected(new Set())
   }
 
@@ -97,43 +102,40 @@ export function AttendeesPage({ api, state, run, busy, navigate, retrying, retry
     setArchiving(null)
   }
 
-  function closeConfirmation() {
-    confirmation.current?.close()
-    setRemoving(null)
-  }
-
   return <>
     <PageBanner title="Attendees" />
     <Card>
-      <div className="table-toolbar directory-toolbar">
-        <div className="directory-filters">
-          <label className="search-box"><Search size={17} aria-hidden />
-            <Input type="search" aria-label="Search attendees" placeholder="Search attendees" value={query}
-              onChange={event => { setQuery(event.target.value); resetSelection() }} />
-          </label>
-          <Select value={typeFilter} onValueChange={value => { setTypeFilter(value); resetSelection() }}>
-            <SelectTrigger aria-label="Filter by attendee type"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All Types</SelectItem>
-              {filterTypes.map(type => <SelectItem key={type} value={type}>{type}</SelectItem>)}
-            </SelectContent>
-          </Select>
-          <Select value={statusFilter} onValueChange={value => { setStatusFilter(value); resetSelection() }}>
-            <SelectTrigger aria-label="Filter by status"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All Statuses</SelectItem>
-              {attendeeStatuses.map(status => <SelectItem key={status} value={status}>{status}</SelectItem>)}
-            </SelectContent>
-          </Select>
-        </div>
+      <div className="table-toolbar attendee-toolbar" role="region" aria-label="Attendee filters and actions" tabIndex={0}>
+        <TablePageSizeSelect {...sizeSelect} />
+        <label className="search-box"><Search size={17} aria-hidden />
+          <Input type="search" aria-label="Search attendees" placeholder="Search attendees" value={query}
+            onChange={event => { setQuery(event.target.value); resetSelection() }} />
+        </label>
+        <Select value={typeFilter} onValueChange={value => { setTypeFilter(value); resetSelection() }}>
+          <SelectTrigger aria-label="Filter by attendee type"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All Types</SelectItem>
+            {filterTypes.map(type => <SelectItem key={type} value={type}>{type}</SelectItem>)}
+          </SelectContent>
+        </Select>
+        <Select value={statusFilter} onValueChange={value => { setStatusFilter(value); resetSelection() }}>
+          <SelectTrigger aria-label="Filter by status"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All Statuses</SelectItem>
+            {attendeeStatuses.map(status => <SelectItem key={status} value={status}>{status}</SelectItem>)}
+          </SelectContent>
+        </Select>
         <div className="directory-toolbar-actions">
-          {restoreIds.length > 0 && <Button variant="destructive" disabled={busy}
-            onClick={() => setRemoving(restoreIds)}><Trash2 aria-hidden /> Delete ({restoreIds.length})</Button>}
-          {restoreIds.length > 0 && <Button variant="success" disabled={busy}
-            onClick={() => void changeStatus(restoreIds, 'Active')}><ArchiveRestore aria-hidden /> Restore ({restoreIds.length})</Button>}
-          {archiveIds.length > 0 && <Button variant="warning" disabled={busy}
-            onClick={() => setArchiving(archiveIds)}><Archive aria-hidden /> Archive ({archiveIds.length})</Button>}
-          <Button ref={addButton} variant="success" aria-haspopup="dialog" disabled={busy}
+          {restoreIds.length > 0 && <Button variant="destructive" className="attendee-bulk-action" disabled={busy}
+            title={deleteLabel} aria-label={deleteLabel} aria-haspopup="dialog"
+            onClick={event => setRemoving({ ids: restoreIds, trigger: event.currentTarget })}><Trash2 aria-hidden />{restoreIds.length}</Button>}
+          {restoreIds.length > 0 && <Button variant="success" className="attendee-bulk-action" disabled={busy}
+            title={restoreLabel} aria-label={restoreLabel}
+            onClick={() => void changeStatus(restoreIds, 'Active')}><ArchiveRestore aria-hidden />{restoreIds.length}</Button>}
+          {archiveIds.length > 0 && <Button variant="warning" className="attendee-bulk-action" disabled={busy}
+            title={archiveLabel} aria-label={archiveLabel} aria-haspopup="dialog"
+            onClick={() => setArchiving(archiveIds)}><Archive aria-hidden />{archiveIds.length}</Button>}
+          <Button ref={addButton} variant="success" className="attendee-add" aria-haspopup="dialog" disabled={busy}
             onClick={event => setEditor({ trigger: event.currentTarget })}><Plus aria-hidden /> Add Attendee</Button>
         </div>
       </div>
@@ -141,18 +143,23 @@ export function AttendeesPage({ api, state, run, busy, navigate, retrying, retry
         <table className="directory-table attendee-table">
           <thead><tr>
             <th scope="col" className="attendee-selection">
-              <input ref={selectAll} type="checkbox" aria-label="Select all attendees on this page" checked={allOnPage} disabled={busy}
+              <input ref={selectAll} type="checkbox" aria-label={pageSize === 'all' ? 'Select all matching attendees' : 'Select all attendees on this page'} checked={allOnPage} disabled={busy}
                 onChange={event => selectRows(rows.map(row => row.id), event.target.checked)} />
             </th>
-            <th scope="col">ID number</th><th scope="col">Name</th><th scope="col">Attendee type</th>
-            <th scope="col">Assigned schedule</th><th scope="col">Status</th><th scope="col" className="right">Actions</th>
+            <TableSortHeader {...sortHeader('number', 'ID number', 'attendee-number')} />
+            <TableSortHeader {...sortHeader('name', 'Name')} />
+            <TableSortHeader {...sortHeader('type', 'Attendee type', 'attendee-type')} />
+            <TableSortHeader {...sortHeader('schedule', 'Assigned schedule')} />
+            <TableSortHeader {...sortHeader('status', 'Status', 'attendee-status')} />
+            <th scope="col" className="right attendee-actions">Actions</th>
           </tr></thead>
           <tbody>{rows.map(row => <tr key={row.id}>
             <td className="attendee-selection">
               <input type="checkbox" aria-label={`Select ${row.name} (${row.number})`} checked={selected.has(row.id)} disabled={busy}
                 onChange={event => selectRows([row.id], event.target.checked)} />
             </td>
-            <td>{row.number}</td><td><strong>{row.name}</strong></td><td>{row.attendeeType ?? 'Unassigned'}</td>
+            <td className="attendee-number" title={row.number}>{row.number}</td>
+            <td><strong>{row.name}</strong></td><td>{row.attendeeType ?? 'Unassigned'}</td>
             <td>{scheduleTitle(row.scheduleId)}</td>
             <td><span className={row.status === 'Active' ? 'pill pill-green' : 'pill'}>{row.status}</span></td>
             <td><div className="row-actions">
@@ -160,14 +167,12 @@ export function AttendeesPage({ api, state, run, busy, navigate, retrying, retry
                 onClick={() => void navigate(`attendees/${row.id}/records`)}><ClipboardList aria-hidden /> Records</Button>
               <Button variant="success" aria-label={`Edit ${row.name}`} aria-haspopup="dialog" disabled={busy}
                 onClick={event => setEditor({ attendee: row, trigger: event.currentTarget })}><Pencil aria-hidden /> Edit</Button>
-              {row.status === 'Archived' && <Button variant="destructive" aria-label={`Delete ${row.name}`} disabled={busy}
-                onClick={() => setRemoving([row.id])}><Trash2 aria-hidden /> Delete</Button>}
             </div></td>
           </tr>)}</tbody>
         </table>
       </div> : <EmptyState icon={<Users size={22} aria-hidden />} title={filtering ? 'No matching attendees' : 'No attendees yet'}
         description={filtering ? 'Try a different search or filter.' : 'Add an attendee to register their RFID card and assign a schedule.'} />}
-      <TablePagination page={currentPage} pageCount={pageCount} total={matches.length} label="attendees" onPage={setPage} />
+      <TablePagination {...pagination} label="attendees" singular="attendee" />
     </Card>
     <dialog ref={archiveConfirmation} className="delete-confirmation" aria-labelledby="attendee-archive-title"
       aria-describedby="attendee-archive-description" onCancel={event => { event.preventDefault(); closeArchiveConfirmation() }}>
@@ -185,34 +190,74 @@ export function AttendeesPage({ api, state, run, busy, navigate, retrying, retry
         }}><Archive aria-hidden /> Archive</Button>
       </div>
     </dialog>
-    <dialog ref={confirmation} className="delete-confirmation" aria-labelledby="attendee-delete-title"
-      aria-describedby="attendee-delete-description" onCancel={event => { event.preventDefault(); closeConfirmation() }}>
-      <h2 id="attendee-delete-title">Delete {removing?.length} {removing?.length === 1 ? 'attendee' : 'attendees'}?</h2>
-      <p id="attendee-delete-description" className="subtle">
-        Permanently delete the selected attendee(s) and all their attendance history? This action cannot be undone.
-      </p>
-      <div className="editor-actions">
-        <Button variant="secondary" autoFocus onClick={closeConfirmation}>Cancel</Button>
-        <Button variant="destructive" disabled={busy} onClick={async () => {
-          if (!removing) return
-          closeConfirmation()
-          if (await run(() => api.deleteAttendees(removing), 'Attendees permanently deleted.')) {
-            selectRows(removing, false)
-            requestAnimationFrame(() => addButton.current?.focus())
-          }
-        }}><Trash2 aria-hidden /> Delete permanently</Button>
-      </div>
-    </dialog>
     {editor && <AttendeeDialog api={api} state={state} run={run} busy={busy} retrying={retrying} retry={retry}
       attendee={editor.attendee} close={() => setEditor(null)} notifySaved={notifySaved}
+      onDelete={attendee => {
+        const current = state.attendees.find(row => row.id === attendee.id)
+        if (current?.status === 'Archived') setRemoving({ ids: [current.id], attendeeName: current.name, trigger: attendee.trigger })
+      }}
       restoreFocus={() => (editor.trigger.isConnected ? editor.trigger : addButton.current)?.focus({ preventScroll: true })} />}
+    {removing && <DeleteAttendeesDialog api={api} run={run} busy={busy} selection={removing}
+      onCancel={() => setRemoving(null)} onDeleted={() => {
+        selectRows(removing.ids, false)
+        if (removing.attendeeName !== undefined) setEditor(null)
+        setRemoving(null)
+      }} restoreFocus={deleted => {
+        const target = !deleted && removing.trigger.isConnected ? removing.trigger : addButton.current
+        target?.focus({ preventScroll: true })
+      }} />}
   </>
 }
 
-function AttendeeDialog({ attendee, api, state, run, busy, retrying, retry, close, notifySaved, restoreFocus }: PageProps & ReaderControls & {
+function DeleteAttendeesDialog({ api, busy, run, selection, onCancel, onDeleted, restoreFocus }: Pick<PageProps, 'api' | 'busy' | 'run'> & {
+  selection: DeleteSelection
+  onCancel: () => void
+  onDeleted: () => void
+  restoreFocus: (deleted: boolean) => void
+}) {
+  const [error, setError] = useState('')
+  const deleted = useRef(false)
+  const { ids, attendeeName } = selection
+  const single = ids.length === 1
+
+  async function confirm() {
+    setError('')
+    await run(async () => {
+      try {
+        await api.deleteAttendees(ids)
+        deleted.current = true
+      } catch (error) {
+        setError(errorText(error))
+        throw error
+      }
+    }, single ? 'Attendee permanently deleted.' : 'Attendees permanently deleted.')
+    if (deleted.current) onDeleted()
+  }
+
+  return <Dialog open onOpenChange={open => { if (!open && !busy) onCancel() }}>
+    <DialogContent className="settings-dialog attendee-delete-dialog" role="alertdialog"
+      onPointerDownOutside={event => event.preventDefault()}
+      onCloseAutoFocus={event => { event.preventDefault(); restoreFocus(deleted.current) }}>
+      <DialogTitle>{attendeeName !== undefined ? `Delete ${attendeeName}?` : `Delete ${ids.length} ${single ? 'attendee' : 'attendees'}?`}</DialogTitle>
+      <DialogDescription className="subtle">
+        {single ? 'This attendee and all associated attendance history will be permanently deleted.'
+          : 'The selected archived attendees and all associated attendance history will be permanently deleted.'}
+        {' '}This action cannot be undone.
+      </DialogDescription>
+      {error && <p className="inline-error" role="alert">{error}</p>}
+      <div className="settings-actions">
+        <Button variant="secondary" disabled={busy} onClick={onCancel}>Cancel</Button>
+        <Button variant="destructive" disabled={busy} onClick={() => void confirm()}><Trash2 aria-hidden /> Delete permanently</Button>
+      </div>
+    </DialogContent>
+  </Dialog>
+}
+
+function AttendeeDialog({ attendee, api, state, run, busy, retrying, retry, close, notifySaved, onDelete, restoreFocus }: PageProps & ReaderControls & {
   attendee?: AttendeeRow
   close: () => void
   notifySaved: (message: string) => void
+  onDelete: (attendee: { id: number; trigger: HTMLButtonElement }) => void
   restoreFocus: () => void
 }) {
   const [draft, setDraft] = useState<AttendeeFields>(() => ({
@@ -235,6 +280,7 @@ function AttendeeDialog({ attendee, api, state, run, busy, retrying, retry, clos
   const [saveError, setSaveError] = useState('')
   const cancelPending = useRef(false)
   const id = attendee?.id
+  const archived = id !== undefined && state.attendees.some(row => row.id === id && row.status === 'Archived')
   const registration = state.registration?.key === key && state.registration.attempt === attempt ? state.registration : null
   const scanError = scanFailure && scanFailure.attempt === attempt ? scanFailure.message : null
   const uid = capturedUid ?? attendee?.uid ?? ''
@@ -424,6 +470,8 @@ function AttendeeDialog({ attendee, api, state, run, busy, retrying, retry, clos
             ? <Button key="scan-cancel" variant="outline" autoFocus disabled={canceling}
                 onClick={() => rescanning ? void cancelRescan() : close()}>{rescanning ? 'Cancel Rescan' : 'Cancel'}</Button>
             : <>
+              {archived && <Button variant="destructive" className="attendee-editor-delete" disabled={busy} aria-haspopup="dialog"
+                onClick={event => onDelete({ id, trigger: event.currentTarget })}><Trash2 aria-hidden /> Delete</Button>}
               <Button variant="outline" disabled={busy} onClick={close}>Cancel</Button>
               <Button variant="outline" disabled={busy} onClick={startScan}><RotateCw aria-hidden /> Rescan RFID</Button>
               <Button variant="success" type="submit" disabled={busy}>

@@ -71,7 +71,8 @@ function readHistory(folder: string): BackupEntry[] {
 export class DatabaseBackups {
   private readonly defaultFolder: string
 
-  constructor(private db: AttendanceDatabase, private databasePath: string, private preferences: DesktopPreferences) {
+  constructor(private db: AttendanceDatabase, private databasePath: string, private preferences: DesktopPreferences,
+    private protectAuditPath?: (path: string) => void) {
     this.defaultFolder = join(dirname(databasePath), 'backups')
   }
 
@@ -113,12 +114,13 @@ export class DatabaseBackups {
     }
   }
 
-  create(operation: BackupOperation) {
+  create(operation: BackupOperation, onWritten?: (filename: string) => void) {
     const date = new Date().toISOString()
     const timestamp = date.replaceAll(':', '-')
     const filename = `ncis-ams_${operation}_${timestamp}_${randomUUID()}.sqlite3`
     try {
       writeVerifiedBackup(join(this.checkedFolder(), filename), target => this.db.backupTo(target))
+      onWritten?.(filename)
       this.preferences.save({ lastBackupDate: date })
       return filename
     } catch (error) {
@@ -144,6 +146,7 @@ export class DatabaseBackups {
   open(source: string) {
     let stage: Database.Database | undefined
     try {
+      this.protectAuditPath?.(source)
       if (!statSync(source).isFile() || this.isLiveFile(source)) throw new Error('Select a separate SQLite backup file.')
       stage = new Database(source, { readonly: true, fileMustExist: true })
       stage.pragma('trusted_schema = OFF')
@@ -161,6 +164,7 @@ export class DatabaseBackups {
   download(filename: string, destination: string) {
     const source = this.historyFile(filename)
     const target = join(realpathSync(dirname(destination)), basename(destination))
+    this.protectAuditPath?.(target)
     if (this.isLiveFile(target) || historyName.test(basename(target)) && statSync(target, { throwIfNoEntry: false })) {
       throw new Error('Choose a new filename or a location outside the backup history.')
     }
@@ -174,6 +178,8 @@ export class DatabaseBackups {
   }
 
   delete(filename: string) {
-    rmSync(this.historyFile(filename))
+    const target = this.historyFile(filename)
+    this.protectAuditPath?.(target)
+    rmSync(target)
   }
 }

@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { CalendarDays, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { eventError, eventTimeLabel, eventTypes, type CalendarEvent, type CalendarEventInput, type EventType } from '../shared/calendar-event'
-import { attendancePage } from '../shared/attendance-table'
+import { timeSortKey } from '../shared/table-sort'
 import { reportDateLabel } from '../shared/ojt-weekly'
 import { PageBanner } from '@/components/desktop-layout'
 import { EmptyState } from '@/components/empty-state'
 import { TablePagination } from '@/components/table-pagination'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { useSortedTablePage } from '@/lib/use-table-pagination'
+import { TableSortHeader } from '@/components/table-sort-header'
+import { TablePageSizeSelect } from '@/components/table-page-size-select'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { TimePicker } from '@/components/ui/time-picker'
@@ -20,25 +23,30 @@ export function HolidayEvents({ state, api, busy, run }: PageProps) {
   const [query, setQuery] = useState('')
   const [type, setType] = useState('all')
   const [date, setDate] = useState('')
-  const [page, setPage] = useState(0)
   const [editor, setEditor] = useState<Editor | null>(null)
   const search = query.trim().toLocaleLowerCase()
   const matches = state.calendarEvents.filter(event => event.name.toLocaleLowerCase().includes(search) &&
     (type === 'all' || type === event.type) && (!date || (date >= event.startDate && date <= event.endDate)))
-  const selection = attendancePage(matches, page, 15)
+  const { rows, sizeSelect, resetPage, pagination, sortHeader } = useSortedTablePage(matches, {
+    name: event => event.name,
+    type: event => event.type,
+    dates: event => [event.startDate, event.endDate],
+    time: event => [timeSortKey(event.startTime), timeSortKey(event.endTime)],
+  }, { field: 'dates', direction: 'descending' })
   const test = state.clock.unlocked
   const addButton = useRef<HTMLButtonElement>(null)
 
   return <>
     <PageBanner title="Holiday & Events" />
     <Card>
-      <div className="table-toolbar directory-toolbar">
+      <div className="table-toolbar directory-toolbar paged-table-toolbar">
         <div className="directory-filters calendar-filters">
+          <TablePageSizeSelect {...sizeSelect} />
           <label className="search-box"><Search size={17} aria-hidden />
             <Input type="search" aria-label="Search events" placeholder="Search events" value={query}
-              onChange={event => { setQuery(event.target.value); setPage(0) }} />
+              onChange={event => { setQuery(event.target.value); resetPage() }} />
           </label>
-          <Select value={type} onValueChange={value => { setType(value); setPage(0) }}>
+          <Select value={type} onValueChange={value => { setType(value); resetPage() }}>
             <SelectTrigger aria-label="Filter by event type"><SelectValue /></SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All Types</SelectItem>
@@ -46,8 +54,8 @@ export function HolidayEvents({ state, api, busy, run }: PageProps) {
             </SelectContent>
           </Select>
           <Input className="calendar-date-filter" type="date" aria-label="Filter by date" value={date}
-            onChange={event => { setDate(event.target.value); setPage(0) }} />
-          {date && <Button variant="outline" onClick={() => { setDate(''); setPage(0) }}>Clear date</Button>}
+            onChange={event => { setDate(event.target.value); resetPage() }} />
+          {date && <Button variant="outline" onClick={() => { setDate(''); resetPage() }}>Clear date</Button>}
         </div>
         <div className="directory-toolbar-actions">
           <Button ref={addButton} variant="success" disabled={busy} onClick={() => setEditor({ mode: 'add' })}>
@@ -55,14 +63,17 @@ export function HolidayEvents({ state, api, busy, run }: PageProps) {
           </Button>
         </div>
       </div>
-      {selection.rows.length ? (
+      {rows.length ? (
         <div className="table-scroll" role="region" aria-label="Holidays and events table" tabIndex={0}>
           <table className="directory-table">
             <thead><tr>
-              <th scope="col">Name</th><th scope="col">Type</th><th scope="col">Date(s)</th>
-              <th scope="col">Time</th><th scope="col" className="right">Actions</th>
+              <TableSortHeader {...sortHeader('name', 'Name')} />
+              <TableSortHeader {...sortHeader('type', 'Type')} />
+              <TableSortHeader {...sortHeader('dates', 'Date(s)')} />
+              <TableSortHeader {...sortHeader('time', 'Time')} />
+              <th scope="col" className="right">Actions</th>
             </tr></thead>
-            <tbody>{selection.rows.map(event => <tr key={event.id}>
+            <tbody>{rows.map(event => <tr key={event.id}>
               <td><strong>{event.name}</strong>{event.isTest && <span className="subtle"> · Test</span>}</td>
               <td><span className={event.type === 'Holiday' ? 'pill pill-green' : 'pill'}>{event.type}</span></td>
               <td>{reportDateLabel(event.startDate)}{event.endDate !== event.startDate && ` – ${reportDateLabel(event.endDate)}`}</td>
@@ -78,8 +89,7 @@ export function HolidayEvents({ state, api, busy, run }: PageProps) {
         </div>
       ) : <EmptyState icon={<CalendarDays size={22} aria-hidden />} title={state.calendarEvents.length ? 'No matching events' : 'No holidays or events'}
         description={state.calendarEvents.length ? 'Try a different name, type, or date.' : 'Add an event to excuse scheduled attendance.'} />}
-      <TablePagination page={selection.page + 1} pageCount={selection.pageCount} total={matches.length}
-        label="events" onPage={next => setPage(next - 1)} />
+      <TablePagination {...pagination} label="events" singular="event" />
     </Card>
     {editor && <EventDialog editor={editor} today={state.attendanceDate} test={test} api={api} busy={busy} run={run}
       close={deleted => { setEditor(null); if (deleted) requestAnimationFrame(() => addButton.current?.focus()) }} />}

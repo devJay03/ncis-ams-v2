@@ -1,17 +1,18 @@
 {
   "name": "rfid-attendance",
-  "productName": "RFID Attendance",
+  "productName": "NCIS-AMS",
   "version": "1.0.0",
   "private": true,
   "description": "Offline RFID attendance for Windows classrooms",
-  "author": "RFID Attendance",
+  "author": "NCIS-AMS",
   "main": "dist-electron/electron/main.js",
   "scripts": {
     "postinstall": "node scripts/prepare-pcsc.cjs && electron-builder install-app-deps",
     "dev": "npm run prepare:ojt-converter && tsc -p tsconfig.electron.json && node scripts/dev-desktop.mjs",
     "dev:frontend": "vite",
+    "prebuild": "node -e \"require('node:fs').rmSync('dist-electron', { recursive: true, force: true })\"",
     "build": "tsc -p tsconfig.electron.json && tsc -p tsconfig.json && vite build",
-    "test": "tsc -p tsconfig.electron.json && node --test tests/database.test.cjs tests/attendance.test.cjs tests/ojt-weekly-docx.test.cjs tests/ojt-issuance.test.cjs",
+    "test": "tsc -p tsconfig.electron.json && node --test tests/database.test.cjs tests/attendance.test.cjs tests/ojt-weekly-docx.test.cjs tests/ojt-issuance.test.cjs tests/audit-log.test.cjs tests/cutoff-report.test.cjs",
     "dist": "npm run prepare:ojt-converter && npm run build && electron-builder --win nsis --x64 --publish never",
     "prepare:ojt-converter": "node scripts/prepare-ojt-converter.cjs",
     "tauri": "node scripts/desktop-compat.cjs"
@@ -26,9 +27,11 @@
   "devDependencies": {
     "@fontsource-variable/inter": "^5.2.0",
     "@radix-ui/react-dialog": "^1.3.1",
+    "@radix-ui/react-popover": "^1.3.1",
     "@radix-ui/react-select": "^2.4.1",
     "@radix-ui/react-slot": "^1.2.4",
     "@tailwindcss/vite": "^4.1.0",
+    "@tauri-apps/api": "~2.12.0",
     "@tauri-apps/cli": "^2.12.6",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^24.0.0",
@@ -49,22 +52,31 @@
   },
   "build": {
     "appId": "local.rfid.attendance",
-    "productName": "RFID Attendance",
+    "productName": "NCIS-AMS",
     "directories": {
       "output": "release"
     },
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/zod/src/**/tests/**"
     ],
     "asarUnpack": [
       "**/*.node"
     ],
     "extraResources": [
       {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
+      },
+      {
         "from": "docs/templates/attendance_report.docx",
         "to": "templates/attendance_report.docx"
+      },
+      {
+        "from": "docs/templates/faculty_staffs_attendance_report.docx",
+        "to": "templates/faculty_staffs_attendance_report.docx"
       },
       {
         "from": "build/ojt-converter/runtime",
@@ -79,10 +91,15 @@
     ],
     "win": {
       "target": "nsis",
+      "executableName": "RFID Attendance",
+      "icon": "build/icon.ico",
       "signExecutable": false
     },
     "nsis": {
-      "artifactName": "RFID-Attendance-Setup.exe",
+      "artifactName": "NCIS-AMS-Setup.exe",
+      "differentialPackage": false,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
     }

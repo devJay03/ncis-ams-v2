@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { AttendanceApi, ReaderStatus } from '../shared/attendance'
 
-function invoke<Input, Output>(channel: Exclude<keyof AttendanceApi, 'onChange' | 'onReaderStatus'>) {
+function invoke<Input, Output>(channel: Exclude<keyof AttendanceApi, 'onChange' | 'onReaderStatus' | 'onAuditLogsReset'>) {
   return async (input?: Input): Promise<Output> => {
     const result = await ipcRenderer.invoke(`attendance:${channel}`, input) as { ok: true; value: Output } | { ok: false; error: string }
     if (!result.ok) throw new Error(result.error)
@@ -10,6 +10,11 @@ function invoke<Input, Output>(channel: Exclude<keyof AttendanceApi, 'onChange' 
 }
 
 const api: AttendanceApi = {
+  listAuditLogs: invoke('listAuditLogs'),
+  getAuditLog: invoke('getAuditLog'),
+  resetSystemLogs: invoke('resetSystemLogs'),
+  getTheme: invoke('getTheme'),
+  setTheme: invoke('setTheme'),
   checkSession: invoke('checkSession'),
   login: invoke('login'),
   logout: invoke('logout'),
@@ -31,6 +36,8 @@ const api: AttendanceApi = {
   resetDatabase: invoke('resetDatabase'),
   getDisplaySettings: invoke('getDisplaySettings'),
   setDisplaySettings: invoke('setDisplaySettings'),
+  getReportGenerationSettings: invoke('getReportGenerationSettings'),
+  setReportGenerationSettings: invoke('setReportGenerationSettings'),
   snapshot: invoke('snapshot'),
   saveAttendee: invoke('saveAttendee'),
   setAttendeeStatus: invoke('setAttendeeStatus'),
@@ -66,6 +73,15 @@ const api: AttendanceApi = {
     ipcRenderer.on('attendance:changed', listener)
     return () => { ipcRenderer.removeListener('attendance:changed', listener) }
   },
+  onAuditLogsReset(callback) {
+    const listener = () => callback()
+    ipcRenderer.on('attendance:audit-logs-reset', listener)
+    return () => { ipcRenderer.removeListener('attendance:audit-logs-reset', listener) }
+  },
 }
 
 contextBridge.exposeInMainWorld('attendance', api)
+contextBridge.exposeInMainWorld('desktopWindow', {
+  minimize: () => ipcRenderer.invoke('desktop-window:minimize'),
+  close: () => ipcRenderer.invoke('desktop-window:close'),
+})

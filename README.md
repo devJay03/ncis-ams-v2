@@ -1,10 +1,10 @@
-# RFID Attendance
+# NCIS-AMS
 
-RFID Attendance is a single-PC Windows app for recording time in and time out with an ACS ACR122U USB reader. Electron and SQLite ship with the app, so attendance works offline without a separate database server.
+NCIS-AMS is a single-PC Windows app for recording time in and time out with an ACS ACR122U USB reader. Electron and SQLite ship with the app, so attendance works offline without a separate database server.
 
 ## Install and use
 
-1. Run `RFID-Attendance-Setup.exe` from the `release` folder, open **RFID Attendance**, and sign in with your local administrator account. See [Local accounts](#local-accounts) for first-run setup.
+1. Run `NCIS-AMS-Setup.exe` from the `release` folder, open **NCIS-AMS**, and sign in with your local administrator account. See [Local accounts](#local-accounts) for first-run setup.
 2. Connect the ACR122U. The app checks the scanner after sign-in and when it restores a remembered session. If the scanner is unavailable, reconnect it or select **Retry Connection**. If Windows does not recognize the reader, check Device Manager and the Windows Smart Card service, or install the appropriate [ACS driver](https://www.acs.com.hk/en/driver/3/acr122u-usb-nfc-reader/).
 3. Test representative student IDs on **Reader** before assigning cards. Remove and tap each ID at least three times and compare the UIDs. Use cards that return a stable UID. The ACR122U supports compatible 13.56 MHz cards. A 125 kHz card cannot be read by this model.
 4. Create a schedule in **Schedules**. In **Attendees**, select **Add Attendee**, tap an RFID card, and enter the attendee’s ID number, name, schedule, and type. Middle initial, suffix, phone number, and email are optional.
@@ -94,7 +94,7 @@ Upgraded databases can contain preserved bcrypt or Argon2 password hashes. Reset
 
 **Remember me** is off by default. It stores a Windows-encrypted token in the existing `settings` table for up to 30 days. The app checks the token and the account before restoring the session. Logging out revokes the token, and changing the password or disabling the account invalidates it. Without secure OS storage, sign-in lasts until the app closes. No schema version bump is required.
 
-The login screen bundles the original project illustration `src/assets/rfid-attendance.svg` for offline use. It uses no third-party artwork.
+The login screen, sidebar, and title bar bundle the official logo at `src/assets/ncis-ams.png` for offline use.
 
 ## Build on Windows x64
 
@@ -107,7 +107,9 @@ npm run dev
 npm run dist
 ```
 
-`npm ci` prepares and rebuilds the PC/SC binding for Electron. The preparation step lets Windows manage the Smart Card service and lets the app retry without elevation if PC/SC is unavailable. The bundled SQLite binding uses Node-API. The x64 NSIS installer is written to `release/RFID-Attendance-Setup.exe` and is unsigned by default.
+`npm ci` prepares and rebuilds the PC/SC binding for Electron. The preparation step lets Windows manage the Smart Card service and lets the app retry without elevation if PC/SC is unavailable. The bundled SQLite binding uses Node-API. The x64 NSIS installer is written to `release/NCIS-AMS-Setup.exe` and is unsigned by default. The packaged executable keeps the filename `RFID Attendance.exe` so existing shortcuts can still find it.
+
+To regenerate desktop icons, copy `docs/images/icon.png` to `src/assets/ncis-ams.png`, run `npm run tauri -- icon src/assets/ncis-ams.png`, and copy `src-tauri/icons/icon.ico` to `build/icon.ico` for Electron.
 
 ## Desktop development
 

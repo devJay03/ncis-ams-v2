@@ -2,7 +2,7 @@ import { weekdays } from '../shared/schedule'
 import { attendeeStatuses, attendeeTypes } from '../shared/attendee'
 import { referenceAlphabet } from '../shared/ojt-weekly'
 
-export const schemaVersion = 7
+export const schemaVersion = 8
 export { weekdays }
 
 const timestamp = "TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))"
@@ -131,7 +131,11 @@ export const schemaV4 = `
 
 const referenceGroup = `[${referenceAlphabet}]`.repeat(4)
 const digest = (column: string) => `length(${column}) = 64 AND ${column} NOT GLOB '*[^0-9a-f]*'`
-export const issuedReportSchema = `
+const issuedOjtPeriodCheck = "strftime('%w', period_from) = '1' AND date(period_from, '+4 days') = period_to"
+const issuedCutoffPeriodCheck = `
+      (substr(period_from, 9) = '11' AND date(period_from, '+14 days') = period_to) OR
+      (substr(period_from, 9) = '26' AND date(period_from, 'start of month', '+1 month', '+9 days') = period_to)`
+const legacyIssuedReportSchema = `
   CREATE TABLE ${issuedReportsTable} (
     id INTEGER PRIMARY KEY,
     reference_code TEXT NOT NULL UNIQUE CHECK (reference_code GLOB 'EDP-${referenceGroup}-${referenceGroup}-${referenceGroup}'),
@@ -143,7 +147,7 @@ export const issuedReportSchema = `
     template_version TEXT NOT NULL CHECK (${digest('template_version')}),
     pdf_sha256 TEXT NOT NULL CHECK (${digest('pdf_sha256')}),
     pdf BLOB NOT NULL CHECK (typeof(pdf) = 'blob'),
-    CHECK (strftime('%w', period_from) = '1' AND date(period_from, '+4 days') = period_to)
+    CHECK (${issuedOjtPeriodCheck})
   );
 `
 export const issuedReportTriggers = `
@@ -155,7 +159,13 @@ export const issuedReportTriggers = `
   CREATE TRIGGER ncis_issued_reports_no_delete BEFORE DELETE ON ${issuedReportsTable}
   BEGIN SELECT RAISE(ABORT, 'Issued reports are immutable'); END;
 `
-export const schemaV5 = schemaV4 + issuedReportSchema
+// Keep the legacy column names and order so existing backups retain their data layout.
+export const issuedReportSchema = legacyIssuedReportSchema.replace(
+  `CHECK (${issuedOjtPeriodCheck})`,
+  `CHECK (CASE WHEN json_type(snapshot, '$.period') IS NULL THEN (${issuedOjtPeriodCheck})
+    ELSE (${issuedCutoffPeriodCheck}) END)`,
+)
+export const schemaV5 = schemaV4 + legacyIssuedReportSchema
 export const attendeeStatusUpgrade = `ALTER TABLE attendees ADD COLUMN status TEXT NOT NULL DEFAULT 'Active'
   CHECK (status IN (${attendeeStatuses.map(status => `'${status}'`).join(', ')}));`
 export const schemaV6 = schemaV5 + attendeeStatusUpgrade
@@ -171,7 +181,15 @@ const calendarTable = legacyHolidays.replace('name TEXT NOT NULL UNIQUE', 'name 
       (start_time IS NOT NULL AND end_time IS NOT NULL AND end_time > start_time))`,
 )
 const calendarIndex = 'CREATE INDEX ncis_calendar_dates ON holidays(is_test, start_date, end_date);'
-export const schema = schemaV6.replace(legacyHolidays, calendarTable + '\n  ' + calendarIndex)
+export const schemaV7 = schemaV6.replace(legacyHolidays, calendarTable + '\n  ' + calendarIndex)
+export const schema = schemaV7.replace(legacyIssuedReportSchema, issuedReportSchema)
+export const issuedReportUpgrade = `
+  ALTER TABLE issued_reports RENAME TO ncis_old_issued_reports;
+  ${issuedReportSchema}
+  INSERT INTO issued_reports SELECT * FROM ncis_old_issued_reports;
+  DROP TABLE ncis_old_issued_reports;
+  ${issuedReportTriggers}
+`
 export const calendarUpgrade = `
   DROP TRIGGER IF EXISTS ncis_touch_holidays;
   ALTER TABLE holidays RENAME TO ncis_old_holidays;
